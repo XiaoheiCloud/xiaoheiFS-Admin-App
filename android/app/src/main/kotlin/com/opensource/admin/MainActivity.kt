@@ -1,4 +1,4 @@
-package com.netmc.xiaoheifs.admin
+package com.opensource.admin
 
 import io.flutter.embedding.android.FlutterActivity
 
