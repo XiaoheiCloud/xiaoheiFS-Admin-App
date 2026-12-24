@@ -60,6 +60,10 @@ def main():
         gh("create", tag, "--verify-tag", "--notes-file", notes, *(
             ["--prerelease"] if beta else []
         ), *assets)
+    elif subprocess.check_output(["gh", "release", "view", tag, "--json", "isDraft", "--jq", ".isDraft"], text=True).strip() == "true":
+        gh("upload", tag, "--clobber", *assets)
+        gh("edit", tag, "--target", os.environ["GITHUB_SHA"], "--draft=false",
+           "--prerelease=" + str(beta).lower())
     downloaded = requests.get(base + tag + "/" + apk.name, stream=True, timeout=120)
     downloaded.raise_for_status()
     digest = hashlib.sha256()

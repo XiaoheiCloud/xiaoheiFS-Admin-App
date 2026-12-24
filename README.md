@@ -31,3 +31,9 @@ Android 在“关于与更新”中检查版本。正式版默认 Release，首�
 2. 在 pubspec.yaml 单调递增 Android versionCode。版本号用 1.3.0 或 1.3.1-beta.1，更新 release/notes.md。最低可用版本由 release/config.json 的 minimum 控制，0 表示不强制。仅当旧版确实不可用时才提高。
 3. 先运行 flutter test，再在 packages/app_updater 下运行 flutter test。合并后给通过验证的提交推送与版本一致的标签，例如 v1.3.0 或 v1.3.1-beta.1。发布流程先签名并核对证书、包名和版本，再发布版本附件，最后切换通道清单。不得复用已经公开的版本号。CNB 同步失败时可重跑 publish 任务复用已签名产物。
 4. 用匿名网络分别下载两个源的安装包，确认摘要，检查安装器可从上一正式签名版本升级。旧调试签名与正式证书不同，首次切换需先备份数据和账号恢复方式。
+
+### 离线签名发布
+
+若两项签名密钥均未配置，标签工作流仅接受已经发布到对应 CNB 版本的签名文件。由保管私钥的构建机设置上述环境变量与 RELEASE_TAG，执行 python3 release/package_release.py，再设置 GITHUB_REPOSITORY 并执行 python3 release/publish.py --mirror。需事先构建对应版本的 ARM64 APK，并安装 Android Build Tools 36.0.0、Python 3.11+、cryptography 43+ 和 requests。上传完成后再推送相同版本的 Git 标签。
+
+GitHub Actions 会比对仓库、标签、应用、通道、版本、最低兼容版本，校验固定的清单公钥、APK 大小、摘要及签名证书，再分发同一份文件。校验失败则停止。私钥丢失将影响后续更新，请妥善离线保管。
