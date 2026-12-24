@@ -1,3 +1,4 @@
+import 'package:app_updater/app_updater.dart';
 import 'package:flutter_quill/flutter_quill.dart'
     show FlutterQuillLocalizations;
 import 'package:flutter_localizations/flutter_localizations.dart';
@@ -43,6 +44,14 @@ class MyApp extends StatelessWidget {
       value: appState,
       child: MaterialApp(
         debugShowCheckedModeBanner: false,
+        builder: (context, child) => UpdateGate(
+          spec: const UpdateSpec(
+            'xiaoheifs-admin',
+            'XiaoheiCloud/xiaoheiFS-Admin-App',
+            'X93cK9LOkKUsvRVjzyNot/BHNx6yGaoFiwwVxT61+tM=',
+          ),
+          child: child!,
+        ),
         supportedLocales: const [Locale("zh", "CN"), Locale("en", "US")],
         locale: const Locale("zh", "CN"),
         localizationsDelegates: const [
