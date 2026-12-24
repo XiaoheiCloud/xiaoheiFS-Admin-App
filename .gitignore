@@ -57,3 +57,6 @@ android/build/
 key.properties
 google-services.json
 GoogleService-Info.plist
+
+android/.kotlin/
+__pycache__/

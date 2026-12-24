@@ -1,3 +1,4 @@
+import 'package:app_updater/app_updater.dart';
 import 'market/market.dart';
 import 'cms/content.dart';
 import '../widgets/console.dart';
@@ -65,6 +66,7 @@ class _SettingsState extends State<SettingsScreen> {
                       ),
                     ),
                   ),
+                if ('关于与更新 检查更新 版本'.contains(query)) const UpdateTile(),
                 if (query.isEmpty)
                   for (final g in groups) ...[
                     const Divider(height: 1, indent: 16),

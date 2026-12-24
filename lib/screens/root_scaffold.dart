@@ -1,3 +1,4 @@
+import 'package:app_updater/app_updater.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'home_screen.dart';
@@ -107,7 +108,7 @@ class _RootScaffoldState extends State<RootScaffold> {
                     context,
                     MaterialPageRoute(builder: (_) => const SettingsScreen()),
                   ),
-                  icon: const Icon(Icons.settings_outlined),
+                  icon: const UpdateIcon(Icons.settings_outlined),
                 ),
                 const SizedBox(width: 4),
               ],

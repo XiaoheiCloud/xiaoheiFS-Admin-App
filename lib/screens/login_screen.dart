@@ -1,8 +1,6 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
-import 'package:package_info_plus/package_info_plus.dart';
 import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
@@ -11,7 +9,6 @@ import '../models/auth_tokens.dart';
 import '../services/admin_auth.dart';
 import '../services/api_client.dart';
 import '../services/app_storage.dart';
-import '../services/update_service.dart';
 import '../widgets/console.dart';
 
 class LoginScreen extends StatefulWidget {
@@ -38,8 +35,6 @@ class _LoginScreenState extends State<LoginScreen>
   bool _saving = false;
   bool _hidden = true;
   String? _error;
-  static bool _hasCheckedUpdateInThisLaunch = false;
-  final UpdateService _updateService = UpdateService();
   final AppStorage _storage = AppStorage();
 
   @override
@@ -55,7 +50,6 @@ class _LoginScreenState extends State<LoginScreen>
         }
       });
     _loadLastSession();
-    _checkAppUpdateIfNeeded();
   }
 
   @override
@@ -86,66 +80,6 @@ class _LoginScreenState extends State<LoginScreen>
     if (session.apiKey != null && session.apiKey!.isNotEmpty) {
       _apiKeyController.text = session.apiKey!;
     }
-  }
-
-  Future<void> _checkAppUpdateIfNeeded() async {
-    if (_hasCheckedUpdateInThisLaunch) return;
-    _hasCheckedUpdateInThisLaunch = true;
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
-
-    try {
-      final info = await PackageInfo.fromPlatform();
-      final buildNumber = int.tryParse(info.buildNumber) ?? 0;
-      final update = await _updateService.checkForUpdate(
-        packageName: info.packageName,
-        versionCode: buildNumber,
-      );
-      if (!mounted || update == null || !update.hasUpdate) return;
-      await _showUpdateDialog(update);
-    } catch (_) {
-      // Keep login flow unaffected if update check fails.
-    }
-  }
-
-  Future<void> _showUpdateDialog(AppUpdateInfo update) async {
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: !update.forceUpdate,
-      builder: (context) {
-        return PopScope(
-          canPop: !update.forceUpdate,
-          child: AlertDialog(
-            title: Text('发现新版本 V${update.latestVersion}'),
-            content: SingleChildScrollView(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text('版本号: ${update.latestVersionCode}'),
-                  const SizedBox(height: 10),
-                  const Text('更新说明:'),
-                  const SizedBox(height: 6),
-                  Text(update.changelog.isEmpty ? '暂无更新说明' : update.changelog),
-                ],
-              ),
-            ),
-            actions: [
-              if (!update.forceUpdate)
-                TextButton(
-                  onPressed: () => Navigator.of(context).pop(),
-                  child: const Text('稍后'),
-                ),
-              FilledButton(
-                onPressed: () async {
-                  await _updateService.openUpdateLink(update.apkUrl);
-                },
-                child: Text(update.forceUpdate ? '立即更新(必需)' : '立即更新'),
-              ),
-            ],
-          ),
-        );
-      },
-    );
   }
 
   Future<void> _loginWithApiKey() async {

@@ -1,0 +1,95 @@
+name: Signed Android release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.release.outputs.build }}
+    steps:
+      - id: release
+        name: Avoid replacing an independently signed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -q '\.apk$'; then
+            echo "Tag already has an APK. Keep the published signature."
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+  build:
+    needs: preflight
+    if: needs.preflight.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.38.9'
+          cache: true
+      - run: |
+          sdkmanager 'build-tools;36.0.0'
+          flutter pub get
+          flutter test --no-pub
+          (cd packages/app_updater && flutter test)
+          flutter build apk --release --target-platform android-arm64 --no-pub
+          python3 -m pip install 'cryptography>=43,<48'
+      - name: Verify identities and sign
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          APP_SIGNING_KEY: ${{ secrets.APP_SIGNING_KEY }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: python3 release/package_release.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-apk
+          path: build/public/
+          if-no-files-found: error
+          retention-days: 3
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-apk
+          path: build/public
+      - run: python3 -m pip install 'requests>=2.32,<3' 'cryptography>=43,<48'
+      - name: Publish immutable APK before changing the channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python3 release/publish.py
+      - name: Mirror signed files to CNB
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$CNB_TOKEN" ]; then
+            echo "::warning::CNB_TOKEN is not configured. GitHub downloads remain available."
+            exit 0
+          fi
+          python3 release/publish.py --mirror
