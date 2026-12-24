@@ -60,7 +60,8 @@ class _Updates extends ChangeNotifier {
       wifi = prefs.getBool('updates.wifi') ?? false;
       channel = Channel.values.firstWhere(
         (v) => v.name == prefs.getString('updates.channel'),
-        orElse: () => Channel.release,
+        orElse: () =>
+            version.contains('-beta.') ? Channel.beta : Channel.release,
       );
       source = Feed.values.firstWhere(
         (v) => v.name == prefs.getString('updates.source'),

@@ -11,8 +11,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  preflight:
     if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.release.outputs.build }}
+    steps:
+      - id: release
+        name: Avoid replacing an independently signed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -q '\.apk$'; then
+            echo "Tag already has an APK. Keep the published signature."
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+  build:
+    needs: preflight
+    if: needs.preflight.outputs.build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
