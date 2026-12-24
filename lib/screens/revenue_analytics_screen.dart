@@ -336,7 +336,7 @@ class _RevenueAnalyticsScreenState extends State<RevenueAnalyticsScreen> {
             ])),
             const SizedBox(height: 12),
             _Panel(
-              title: '收入占比（可点下钻）',
+              title: '收入占比',
               icon: Icons.pie_chart_outline_rounded,
               action: TextButton.icon(
                 onPressed: _level == 'overall' ? null : _goLevelUp,
@@ -459,10 +459,10 @@ class _FilterCard extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(14), border: Border.all(color: const Color(0xFFE5EAF2))),
+      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(3), border: Border.all(color: const Color(0xFFE5EAF2))),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
-          const Icon(Icons.tune_rounded, size: 18, color: Color(0xFF1E88E5)),
+          const Icon(Icons.tune_rounded, size: 18, color: Color(0xFF0052D9)),
           const SizedBox(width: 6),
           const Text('筛选条件', style: TextStyle(fontWeight: FontWeight.w700)),
           const Spacer(),
@@ -545,11 +545,11 @@ class _QuickChip extends StatelessWidget {
   Widget build(BuildContext context) {
     return InkWell(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(12),
+      borderRadius: BorderRadius.circular(3),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        decoration: BoxDecoration(color: selected ? const Color(0xFFE8F2FF) : Colors.white, borderRadius: BorderRadius.circular(12), border: Border.all(color: selected ? const Color(0xFF1E88E5) : const Color(0xFFD7DFEB))),
-        child: Text(text, style: TextStyle(color: selected ? const Color(0xFF1E88E5) : null, fontWeight: FontWeight.w600, fontSize: 12.5)),
+        decoration: BoxDecoration(color: selected ? const Color(0xFFE8F2FF) : Colors.white, borderRadius: BorderRadius.circular(3), border: Border.all(color: selected ? const Color(0xFF0052D9) : const Color(0xFFD7DFEB))),
+        child: Text(text, style: TextStyle(color: selected ? const Color(0xFF0052D9) : null, fontWeight: FontWeight.w600, fontSize: 12.5)),
       ),
     );
   }
@@ -565,15 +565,14 @@ class _Panel extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(14), border: Border.all(color: const Color(0xFFE5EAF2))),
+      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(3), border: Border.all(color: const Color(0xFFE5EAF2))),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(children: [
-            Icon(icon, color: const Color(0xFF1E88E5)),
+            Icon(icon, color: const Color(0xFF0052D9)),
             const SizedBox(width: 6),
-            Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
-            const Spacer(),
+            Expanded(child:Text(title, style: const TextStyle(fontWeight: FontWeight.w700))),
             if (action != null) action!,
           ]),
           const SizedBox(height: 8),
@@ -637,7 +636,7 @@ class _SharePanelBody extends StatelessWidget {
                       padding: const EdgeInsets.symmetric(vertical: 3),
                       child: Row(
                         children: [
-                          Container(width: 8, height: 8, decoration: BoxDecoration(color: d.color, borderRadius: BorderRadius.circular(8))),
+                          Container(width: 8, height: 8, decoration: BoxDecoration(color: d.color, borderRadius: BorderRadius.circular(3))),
                           const SizedBox(width: 6),
                           Expanded(child: Text(d.label, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12))),
                           Text('${ratio.toStringAsFixed(1)}%', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
@@ -666,7 +665,7 @@ class _SharePanelBody extends StatelessWidget {
                     tween: Tween<double>(begin: 0, end: progress),
                     duration: const Duration(milliseconds: 420),
                     curve: Curves.easeOutCubic,
-                    builder: (context, t, _) => LinearProgressIndicator(value: t, minHeight: 6, borderRadius: BorderRadius.circular(99)),
+                    builder: (context, t, _) => LinearProgressIndicator(value: t, minHeight: 6, borderRadius: BorderRadius.circular(3)),
                   ),
                 ],
               ),
@@ -730,7 +729,7 @@ class _DonutChart extends StatelessWidget {
                   height: 62,
                   decoration: BoxDecoration(
                     color: Colors.white,
-                    borderRadius: BorderRadius.circular(99),
+                    borderRadius: BorderRadius.circular(3),
                     border: Border.all(color: const Color(0xFFE5EAF2)),
                   ),
                   alignment: Alignment.center,
@@ -822,7 +821,7 @@ class _Kpi extends StatelessWidget {
       width: 190,
       margin: const EdgeInsets.only(right: 10),
       padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(gradient: LinearGradient(colors: gradient, begin: Alignment.topLeft, end: Alignment.bottomRight), borderRadius: BorderRadius.circular(14), border: Border.all(color: const Color(0xFFE5EAF2))),
+      decoration: BoxDecoration(gradient: LinearGradient(colors: gradient, begin: Alignment.topLeft, end: Alignment.bottomRight), borderRadius: BorderRadius.circular(3), border: Border.all(color: const Color(0xFFE5EAF2))),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(title, style: const TextStyle(fontWeight: FontWeight.w700)), const SizedBox(height: 10), valueWidget, const SizedBox(height: 8), Text(subtitle, style: Theme.of(context).textTheme.bodySmall)]),
     );
   }
@@ -834,7 +833,7 @@ class _Tag extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = rank > 0 && rank <= 3 ? const Color(0xFFD97706) : const Color(0xFF64748B);
-    return Container(padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3), decoration: BoxDecoration(color: c.withOpacity(0.12), borderRadius: BorderRadius.circular(99)), child: Text('#${rank <= 0 ? '-' : rank}', style: TextStyle(color: c, fontWeight: FontWeight.w700, fontSize: 11)));
+    return Container(padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3), decoration: BoxDecoration(color: c.withOpacity(0.12), borderRadius: BorderRadius.circular(3)), child: Text('#${rank <= 0 ? '-' : rank}', style: TextStyle(color: c, fontWeight: FontWeight.w700, fontSize: 11)));
   }
 }
 
@@ -853,7 +852,7 @@ class _DetailItem extends StatelessWidget {
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(borderRadius: BorderRadius.circular(12), border: Border.all(color: const Color(0xFFE5EAF2))),
+      decoration: BoxDecoration(borderRadius: BorderRadius.circular(3), border: Border.all(color: const Color(0xFFE5EAF2))),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [Expanded(child: Text(_s(e['order_no'], '-'), maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700, fontFamily: 'monospace'))), Text('$sign¥${(amount.abs() / 100).toStringAsFixed(2)}', style: TextStyle(color: color, fontWeight: FontWeight.w800))]),
         const SizedBox(height: 6),
@@ -870,34 +869,18 @@ class _DetailItem extends StatelessWidget {
   }
 }
 
-class _UserAvatar extends StatelessWidget {
-  final String url;
-  const _UserAvatar({required this.url});
-  @override
-  Widget build(BuildContext context) {
-    if (url.isEmpty) {
-      return const CircleAvatar(
-        radius: 11,
-        backgroundColor: Color(0xFFE2E8F0),
-        child: Icon(Icons.person, size: 12, color: Color(0xFF64748B)),
-      );
-    }
-    return CircleAvatar(
-      radius: 11,
-      backgroundColor: const Color(0xFFE2E8F0),
-      backgroundImage: NetworkImage(url),
-      onBackgroundImageError: (_, __) {},
-    );
-  }
+class _UserAvatar extends StatelessWidget{
+ final String url;
+ const _UserAvatar({required this.url});
+ @override Widget build(BuildContext context)=>AccountPhoto(url:url,radius:13);
 }
-
 class _StatusTag extends StatelessWidget {
   final String status;
   const _StatusTag(this.status);
   @override
   Widget build(BuildContext context) {
     final m = _statusMeta(status);
-    return Container(padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3), decoration: BoxDecoration(color: m.$2.withOpacity(0.1), borderRadius: BorderRadius.circular(999)), child: Text(m.$1, style: TextStyle(color: m.$2, fontWeight: FontWeight.w700, fontSize: 11)));
+    return Container(padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3), decoration: BoxDecoration(color: m.$2.withOpacity(0.1), borderRadius: BorderRadius.circular(3)), child: Text(m.$1, style: TextStyle(color: m.$2, fontWeight: FontWeight.w700, fontSize: 11)));
   }
 }
 
@@ -965,7 +948,7 @@ class _TrendState extends State<_Trend> {
                         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                         decoration: BoxDecoration(
                           color: const Color(0xEE0F172A),
-                          borderRadius: BorderRadius.circular(8),
+                          borderRadius: BorderRadius.circular(3),
                         ),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -1060,7 +1043,7 @@ class _UserSummaryCard extends StatelessWidget {
     Widget kv(String k, String v) => Padding(padding: const EdgeInsets.symmetric(vertical: 3), child: Row(children: [SizedBox(width: 96, child: Text(k, style: const TextStyle(color: Color(0xFF475569)))), Expanded(child: Text(v, style: const TextStyle(fontWeight: FontWeight.w600)))]));
     return Container(
       padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(color: const Color(0xFFF8FAFD), borderRadius: BorderRadius.circular(12), border: Border.all(color: const Color(0xFFE5EAF2))),
+      decoration: BoxDecoration(color: const Color(0xFFF8FAFD), borderRadius: BorderRadius.circular(3), border: Border.all(color: const Color(0xFFE5EAF2))),
       child: Column(children: [kv('用户', user), kv('总收入贡献', '¥${(summary.total / 100).toStringAsFixed(2)}'), kv('订单数', '${summary.count}'), kv('净收入订单', '${summary.positive}'), kv('退款/负数订单', '${summary.negative}'), kv('客单价', '¥${(summary.avg / 100).toStringAsFixed(2)}'), kv('最近支付时间', summary.last)]),
     );
   }

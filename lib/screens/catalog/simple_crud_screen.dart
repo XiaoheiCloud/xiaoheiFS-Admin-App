@@ -126,7 +126,7 @@ class _SimpleCrudScreenState extends State<SimpleCrudScreen> {
                 onPressed: () {
                   final client = context.read<AppState>().apiClient;
                   if (client != null) {
-                    setState(() => _future = _load(client));
+                    setState(() { _future = _load(client); });
                   }
                 },
               ),
@@ -140,7 +140,7 @@ class _SimpleCrudScreenState extends State<SimpleCrudScreen> {
             onRefresh: () async {
               final client = context.read<AppState>().apiClient;
               if (client != null) {
-                setState(() => _future = _load(client));
+                setState(() { _future = _load(client); });
               }
               await _future;
             },
@@ -155,11 +155,11 @@ class _SimpleCrudScreenState extends State<SimpleCrudScreen> {
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
                       gradient: const LinearGradient(
-                        colors: [Color(0xFF1E88E5), Color(0xFF42A5F5)],
+                        colors: [Color(0xFF0052D9), Color(0xFF1677FF)],
                         begin: Alignment.topLeft,
                         end: Alignment.bottomRight,
                       ),
-                      borderRadius: BorderRadius.circular(14),
+                      borderRadius: BorderRadius.circular(3),
                     ),
                     child: Row(
                       children: [
@@ -190,23 +190,23 @@ class _SimpleCrudScreenState extends State<SimpleCrudScreen> {
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
                     color: Colors.white,
-                    borderRadius: BorderRadius.circular(14),
+                    borderRadius: BorderRadius.circular(3),
                     border: Border.all(color: const Color(0xFFE2E8F0)),
                   ),
                   child: InkWell(
                     onTap: () => _openEditor(item: item),
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: BorderRadius.circular(3),
                     child: Row(
                       children: [
                         Container(
                           padding: const EdgeInsets.all(8),
                           decoration: BoxDecoration(
-                            color: const Color(0xFF1E88E5).withOpacity(0.12),
-                            borderRadius: BorderRadius.circular(10),
+                            color: const Color(0xFF0052D9).withOpacity(0.12),
+                            borderRadius: BorderRadius.circular(3),
                           ),
                           child: const Icon(
                             Icons.view_list_outlined,
-                            color: Color(0xFF1E88E5),
+                            color: Color(0xFF0052D9),
                           ),
                         ),
                         const SizedBox(width: 10),

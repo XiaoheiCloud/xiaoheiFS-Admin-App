@@ -20,7 +20,7 @@ class _ScheduledTasksScreenState extends State<ScheduledTasksScreen> {
     super.didChangeDependencies();
     final client = context.read<AppState>().apiClient;
     if (client != null) {
-      _future = _load(client);
+      _future ??= _load(client);
     }
   }
 
@@ -33,7 +33,7 @@ class _ScheduledTasksScreenState extends State<ScheduledTasksScreen> {
 
   void _refresh() {
     final client = context.read<AppState>().apiClient;
-    if (client != null) setState(() => _future = _load(client));
+    if (client != null) setState(() { _future = _load(client); });
   }
 
   @override
@@ -41,9 +41,9 @@ class _ScheduledTasksScreenState extends State<ScheduledTasksScreen> {
     return FutureBuilder<List<TaskItem>>(
       future: _future,
       builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
-          return const Scaffold(
-            body: Center(child: CircularProgressIndicator()),
+        if (!snapshot.hasData&&snapshot.connectionState == ConnectionState.waiting) {
+          return Scaffold(appBar:AppBar(title:const Text('定时任务')),
+            body:const  Center(child: CircularProgressIndicator()),
           );
         }
         if (snapshot.hasError) {
@@ -73,11 +73,11 @@ class _ScheduledTasksScreenState extends State<ScheduledTasksScreen> {
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
                       gradient: const LinearGradient(
-                        colors: [Color(0xFF1E88E5), Color(0xFF42A5F5)],
+                        colors: [Color(0xFF0052D9), Color(0xFF1677FF)],
                         begin: Alignment.topLeft,
                         end: Alignment.bottomRight,
                       ),
-                      borderRadius: BorderRadius.circular(14),
+                      borderRadius: BorderRadius.circular(3),
                     ),
                     child: const Row(
                       children: [
@@ -106,19 +106,19 @@ class _ScheduledTasksScreenState extends State<ScheduledTasksScreen> {
                 final theme = Theme.of(context);
                 final colorScheme = theme.colorScheme;
                 final statusColor = item.enabled
-                    ? const Color(0xFF00A68C)
+                    ? const Color(0xFF00875A)
                     : const Color(0xFF546E7A);
                 return Material(
                   color: Colors.transparent,
                   child: InkWell(
-                    borderRadius: BorderRadius.circular(16),
+                    borderRadius: BorderRadius.circular(3),
                     onTap: () => _openConfig(item),
                     child: Container(
                       margin: const EdgeInsets.only(bottom: 12),
                       padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
                         color: colorScheme.surface,
-                        borderRadius: BorderRadius.circular(16),
+                        borderRadius: BorderRadius.circular(3),
                         border: Border.all(
                           color: colorScheme.outlineVariant.withOpacity(0.5),
                         ),
@@ -139,7 +139,7 @@ class _ScheduledTasksScreenState extends State<ScheduledTasksScreen> {
                                 padding: const EdgeInsets.all(8),
                                 decoration: BoxDecoration(
                                   color: statusColor.withOpacity(0.12),
-                                  borderRadius: BorderRadius.circular(10),
+                                  borderRadius: BorderRadius.circular(3),
                                 ),
                                 child: Icon(Icons.schedule, color: statusColor),
                               ),
@@ -204,7 +204,7 @@ class _ScheduledTasksScreenState extends State<ScheduledTasksScreen> {
                                     item.lastStatus.toLowerCase().contains(
                                       'fail',
                                     )
-                                    ? const Color(0xFFD32F2F)
+                                    ? const Color(0xFFC13430)
                                     : colorScheme.onSurfaceVariant,
                               ),
                             ),
@@ -357,7 +357,7 @@ class _InfoPill extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       decoration: BoxDecoration(
         color: outlined ? Colors.transparent : color.withOpacity(0.12),
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(3),
         border: outlined ? Border.all(color: color.withOpacity(0.4)) : null,
       ),
       child: Text(

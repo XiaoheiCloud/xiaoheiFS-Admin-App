@@ -26,8 +26,8 @@ class _ScheduledTaskRunsScreenState extends State<ScheduledTaskRunsScreen> {
   List<Map<String, dynamic>> _items = [];
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void initState() {
+    super.initState();
     _load(showSpinner: true);
   }
 
@@ -97,11 +97,11 @@ class _ScheduledTaskRunsScreenState extends State<ScheduledTaskRunsScreen> {
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
                     gradient: const LinearGradient(
-                      colors: [Color(0xFF1E88E5), Color(0xFF42A5F5)],
+                      colors: [Color(0xFF0052D9), Color(0xFF1677FF)],
                       begin: Alignment.topLeft,
                       end: Alignment.bottomRight,
                     ),
-                    borderRadius: BorderRadius.circular(14),
+                    borderRadius: BorderRadius.circular(3),
                   ),
                   child: const Row(
                     children: [
@@ -180,10 +180,10 @@ class _RunCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final status = (item['status'] ?? item['result'] ?? '').toString();
     final color = status.toLowerCase().contains('fail')
-        ? const Color(0xFFD32F2F)
+        ? const Color(0xFFC13430)
         : (status.toLowerCase().contains('success')
               ? const Color(0xFF2E7D32)
-              : const Color(0xFFEF6C00));
+              : const Color(0xFFB95400));
     final started = _readTime(item, const [
       'run_at',
       'started_at',
@@ -221,7 +221,7 @@ class _RunCard extends StatelessWidget {
                   ),
                   decoration: BoxDecoration(
                     color: color.withOpacity(0.12),
-                    borderRadius: BorderRadius.circular(999),
+                    borderRadius: BorderRadius.circular(3),
                   ),
                   child: Text(
                     status.isEmpty ? '未知' : status,

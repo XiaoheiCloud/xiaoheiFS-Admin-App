@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../app_state.dart';
+import '../widgets/console.dart';
 import '../services/probe_api.dart';
 import '../services/sse_client.dart';
 
@@ -27,7 +28,9 @@ class _ProbeDetailScreenState extends State<ProbeDetailScreen> {
   DateTime? _lastRefreshAt;
   Timer? _refreshTimer;
   bool _refreshInFlight = false;
-  bool _portsExpanded = false;
+  bool? _online;
+  bool _slaFailed = false, _slaBusy = false;
+  DateTime? _lastSlaCheck;
 
   final TextEditingController _keywordCtl = TextEditingController();
   final ScrollController _logScrollCtl = ScrollController();
@@ -48,7 +51,12 @@ class _ProbeDetailScreenState extends State<ProbeDetailScreen> {
       _api = ProbeApi(client);
       _refreshAll();
       _refreshTimer = Timer.periodic(const Duration(seconds: 5), (_) {
-        _refreshAll();
+        if (mounted &&
+            ModalRoute.isCurrentOf(context) == true &&
+            WidgetsBinding.instance.lifecycleState ==
+                AppLifecycleState.resumed) {
+          _refreshAll();
+        }
       });
     }
   }
@@ -56,7 +64,8 @@ class _ProbeDetailScreenState extends State<ProbeDetailScreen> {
   @override
   void dispose() {
     _refreshTimer?.cancel();
-    _stopLog();
+    _logConn?.close();
+    _portCtl.dispose();
     _keywordCtl.dispose();
     _logScrollCtl.dispose();
     super.dispose();
@@ -65,36 +74,59 @@ class _ProbeDetailScreenState extends State<ProbeDetailScreen> {
   Future<void> _refreshAll({bool forceSnapshot = false}) async {
     if (_api == null || _refreshInFlight) return;
     _refreshInFlight = true;
-    setState(() {
-      _loading = true;
-      _error = '';
-    });
+    final stamp = DateTime.now();
+    if (forceSnapshot || _probe == null) setState(() => _loading = true);
+    if (forceSnapshot ||
+        _lastSlaCheck == null ||
+        stamp.difference(_lastSlaCheck!).inMinutes >= 1) {
+      unawaited(_refreshSla(stamp));
+    }
     try {
-      final ts = DateTime.now().millisecondsSinceEpoch;
-      final results = await Future.wait([
-        _api!.getProbeDetail(
-          widget.probeId,
-          refreshSnapshot: forceSnapshot,
-          timestamp: ts,
-        ),
-        _api!.getProbeSla(widget.probeId, days: 7, timestamp: ts),
-      ]);
+      final result = await _api!.getProbeDetail(
+        widget.probeId,
+        refreshSnapshot: forceSnapshot,
+        timestamp: stamp.millisecondsSinceEpoch,
+      );
       if (!mounted) return;
+      if (result.probe == null) throw const FormatException();
       setState(() {
-        _probe = (results[0] as ProbeDetailResult).probe;
-        _sla = results[1] as ProbeSla?;
+        _probe = result.probe;
+        _online = result.online;
         _lastRefreshAt = DateTime.now();
-        _portsExpanded = false;
+        _error = '';
       });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _error = e.toString());
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('刷新失败: $e')));
+    } catch (_) {
+      if (mounted) {
+        setState(
+          () => _error = _probe == null ? '暂时无法获取探针信息' : '刷新失败，当前显示上次快照',
+        );
+      }
     } finally {
       _refreshInFlight = false;
-      if (mounted) setState(() => _loading = false);
+      if (mounted && _loading) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _refreshSla(DateTime stamp) async {
+    if (_slaBusy) return;
+    _slaBusy = true;
+    _lastSlaCheck = stamp;
+    try {
+      final result = await _api!.getProbeSla(
+        widget.probeId,
+        days: 7,
+        timestamp: stamp.millisecondsSinceEpoch,
+      );
+      if (mounted) {
+        setState(() {
+          _slaFailed = result == null;
+          if (result != null) _sla = result;
+        });
+      }
+    } catch (_) {
+      if (mounted) setState(() => _slaFailed = true);
+    } finally {
+      _slaBusy = false;
     }
   }
 
@@ -114,6 +146,7 @@ class _ProbeDetailScreenState extends State<ProbeDetailScreen> {
         lines: _logLines,
         follow: _logFollow,
       );
+      if (!mounted) return;
       if (session.streamPath.isEmpty) {
         throw Exception('未返回日志流地址');
       }
@@ -130,6 +163,9 @@ class _ProbeDetailScreenState extends State<ProbeDetailScreen> {
         session.streamPath,
       );
 
+      if (Uri.parse(url).origin != Uri.parse(appState.session!.apiUrl).origin) {
+        throw const FormatException('日志地址与主控不匹配');
+      }
       _logConn = SseClient.connect(
         url,
         headers: headers,
@@ -204,7 +240,7 @@ class _ProbeDetailScreenState extends State<ProbeDetailScreen> {
     });
     if (_autoScroll) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!_logScrollCtl.hasClients) return;
+        if (!mounted || !_logScrollCtl.hasClients) return;
         _logScrollCtl.jumpTo(_logScrollCtl.position.maxScrollExtent);
       });
     }
@@ -230,786 +266,732 @@ class _ProbeDetailScreenState extends State<ProbeDetailScreen> {
     return '$base$p';
   }
 
+  static const _gap = SizedBox(height: 12);
+  String _portSearch = '';
+  bool _listeningOnly = false;
+  final _portCtl = TextEditingController();
+
   @override
   Widget build(BuildContext context) {
-    final probe = _probe;
-    final isNarrow = MediaQuery.of(context).size.width < 900;
-
+    final p = _probe;
     return Scaffold(
       appBar: AppBar(
-        title: Text(probe?.name.isNotEmpty == true ? probe!.name : '探针详情'),
+        title: Text(
+          p != null && p.name.isNotEmpty ? p.name : '探针详情',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
         actions: [
           IconButton(
+            tooltip: '刷新快照',
             onPressed: _loading ? null : () => _refreshAll(forceSnapshot: true),
             icon: const Icon(Icons.refresh),
           ),
         ],
       ),
-      body: probe == null && _loading
-          ? const Center(child: CircularProgressIndicator())
-          : RefreshIndicator(
-              onRefresh: () => _refreshAll(forceSnapshot: true),
-              child: ListView(
-                physics: const AlwaysScrollableScrollPhysics(),
-                padding: const EdgeInsets.fromLTRB(10, 8, 10, 14),
-                children: [
-                  _buildHeader(probe),
-                  if (_error.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: Text(
-                        '刷新失败：$_error',
-                        style: TextStyle(
-                          color: Theme.of(context).colorScheme.error,
-                        ),
+      body: SafeArea(
+        child: p == null
+            ? Center(
+                child: _loading
+                    ? const CircularProgressIndicator()
+                    : Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            _error.isEmpty ? '暂无探针信息' : _error,
+                            style: secondary,
+                          ),
+                          TextButton(
+                            onPressed: _refreshAll,
+                            child: const Text('重新加载'),
+                          ),
+                        ],
                       ),
-                    ),
-                  const SizedBox(height: 6),
-                  _buildMetrics(probe, isNarrow),
-                  const SizedBox(height: 6),
-                  _buildResourceCards(probe, isNarrow),
-                  const SizedBox(height: 6),
-                  _buildSystemAndDisk(probe, isNarrow),
-                  if (_ports(probe).isNotEmpty) ...[
-                    const SizedBox(height: 6),
-                    _buildPorts(probe),
-                  ],
-                  const SizedBox(height: 6),
-                  _buildLogCard(),
-                ],
-              ),
-            ),
-    );
-  }
-
-  Widget _buildHeader(ProbeNode? probe) {
-    final tags = probe?.tags ?? const <String>[];
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(14),
-        gradient: const LinearGradient(
-          colors: [Color(0xFF0EA5E9), Color(0xFF2563EB)],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x260F172A),
-            blurRadius: 16,
-            offset: Offset(0, 8),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 40,
-                height: 40,
-                decoration: BoxDecoration(
-                  color: Colors.white24,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: const Icon(Icons.sensors_rounded, color: Colors.white),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  probe?.name.isNotEmpty == true ? probe!.name : '-',
-                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                    color: Colors.white,
-                  ),
-                ),
-              ),
-              _StatusPill(status: probe?.status ?? ''),
-            ],
-          ),
-          const SizedBox(height: 4),
-          Text(
-            'ID: ${probe?.id ?? '-'} · Agent: ${probe?.agentId.isNotEmpty == true ? probe!.agentId : '-'}',
-            style: const TextStyle(color: Colors.white, fontSize: 12),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            '上次刷新：${_formatDateTime(_lastRefreshAt?.toIso8601String() ?? '')}',
-            style: const TextStyle(color: Colors.white70, fontSize: 11),
-          ),
-          if (tags.isNotEmpty) ...[
-            const SizedBox(height: 6),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: tags
-                  .take(6)
-                  .map(
-                    (t) => Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 3,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.white24,
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        t,
-                        style: const TextStyle(color: Colors.white, fontSize: 10.5),
-                      ),
-                    ),
-                  )
-                  .toList(),
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
-  Widget _buildMetrics(ProbeNode? probe, bool isNarrow) {
-    final items = [
-      _MetricItem(
-        '系统运行时长',
-        _formatUptime(
-          _system(probe)['uptime'] ?? _system(probe)['uptime_seconds'],
-        ),
-        '持续运行中',
-        Icons.timer_outlined,
-      ),
-      _MetricItem(
-        '7天 SLA',
-        '${(_sla?.uptimePercent ?? 0).toStringAsFixed(2)}%',
-        '在线 ${_sla?.onlineSeconds ?? 0} 秒',
-        Icons.shield_outlined,
-      ),
-      _MetricItem(
-        '最后心跳',
-        _formatDateShort(probe?.lastHeartbeatAt ?? ''),
-        _fromNow(probe?.lastHeartbeatAt ?? ''),
-        Icons.favorite_border_rounded,
-      ),
-      _MetricItem(
-        '最后快照',
-        _formatDateShort(probe?.lastSnapshotAt ?? ''),
-        _fromNow(probe?.lastSnapshotAt ?? ''),
-        Icons.image_search_rounded,
-      ),
-    ];
-
-    if (isNarrow) {
-      return GridView.builder(
-        shrinkWrap: true,
-        physics: const NeverScrollableScrollPhysics(),
-        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: 2,
-          mainAxisSpacing: 6,
-          crossAxisSpacing: 6,
-          mainAxisExtent: 100,
-        ),
-        itemCount: items.length,
-        itemBuilder: (_, i) => _MetricCard(item: items[i]),
-      );
-    }
-
-    return Row(
-      children: List.generate(items.length, (i) {
-        return Expanded(
-          child: Padding(
-            padding: EdgeInsets.only(right: i == items.length - 1 ? 0 : 8),
-            child: _MetricCard(item: items[i]),
-          ),
-        );
-      }),
-    );
-  }
-
-  Widget _buildResourceCards(ProbeNode? probe, bool isNarrow) {
-    final cpu = _num(_cpu(probe)['usage_percent']);
-    final mem = _num(_memory(probe)['usage_percent']);
-    final disks = _disks(probe).take(2).toList();
-
-    final cards = <Widget>[
-      _ResourceCard(
-        title: 'CPU 使用率',
-        percent: cpu,
-        detail1: '型号：${_str(_cpu(probe)['model'])}',
-        detail2: '核心：${_str(_cpu(probe)['cores'])}',
-      ),
-      _ResourceCard(
-        title: '内存使用率',
-        percent: mem,
-        detail1: '总量：${_formatBytes(_memory(probe)['total'])}',
-        detail2: '已用：${_formatBytes(_memory(probe)['used'])}',
-      ),
-      ...disks.map(
-        (d) => _ResourceCard(
-          title: '磁盘 ${_str(d['mount'])}',
-          percent: _num(d['usage_percent']),
-          detail1: '${_formatBytes(d['used'])} / ${_formatBytes(d['total'])}',
-          detail2: _str(d['fs']),
-        ),
-      ),
-    ];
-
-    if (isNarrow) {
-      return Column(
-        children: cards
-            .map(
-              (w) =>
-                  Padding(padding: const EdgeInsets.only(bottom: 8), child: w),
-            )
-            .toList(),
-      );
-    }
-
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: cards
-          .map(
-            (w) => Expanded(
-              child: Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: w,
-              ),
-            ),
-          )
-          .toList(),
-    );
-  }
-
-  Widget _buildSystemAndDisk(ProbeNode? probe, bool isNarrow) {
-    final systemCard = _Panel(
-      title: '系统信息',
-      child: Column(
-        children: [
-          _kv('主机名', _str(_system(probe)['hostname'])),
-          _kv('平台', _str(_system(probe)['platform'])),
-          _kv(
-            '内核',
-            _str(_system(probe)['kernel'] ?? _system(probe)['kernel_version']),
-          ),
-          _kv('OS 类型', probe?.osType ?? '-'),
-        ],
-      ),
-    );
-
-    final diskRows = _disks(probe);
-    final diskCard = _Panel(
-      title: '磁盘详情',
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: DataTable(
-          columns: const [
-            DataColumn(label: Text('挂载点')),
-            DataColumn(label: Text('文件系统')),
-            DataColumn(label: Text('总量')),
-            DataColumn(label: Text('使用率')),
-          ],
-          rows: diskRows
-              .map(
-                (d) => DataRow(
-                  cells: [
-                    DataCell(Text(_str(d['mount']))),
-                    DataCell(Text(_str(d['fs']))),
-                    DataCell(Text(_formatBytes(d['total']))),
-                    DataCell(
-                      Text('${_num(d['usage_percent']).toStringAsFixed(1)}%'),
-                    ),
-                  ],
-                ),
               )
-              .toList(),
-        ),
+            : DefaultTabController(
+                length: 4,
+                child: Column(
+                  children: [
+                    const Material(
+                      color: Colors.white,
+                      child: TabBar(
+                        labelPadding: EdgeInsets.symmetric(horizontal: 4),
+                        indicatorSize: TabBarIndicatorSize.tab,
+                        dividerColor: rule,
+                        indicatorColor: blue,
+                        labelColor: blue,
+                        unselectedLabelColor: muted,
+                        tabs: [
+                          Tab(text: '概览'),
+                          Tab(text: '系统'),
+                          Tab(text: '端口'),
+                          Tab(text: '日志'),
+                        ],
+                      ),
+                    ),
+                    if (_error.isNotEmpty) Notice(_error, warning: true),
+                    Expanded(
+                      child: TabBarView(
+                        children: [
+                          _scroll('summary', _summary(p)),
+                          _scroll('system', _systemPage(p)),
+                          _portsPage(p.snapshot.ports),
+                          _logsPage(),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
       ),
     );
+  }
 
-    if (isNarrow) {
-      return Column(
-        children: [systemCard, const SizedBox(height: 8), diskCard],
-      );
-    }
+  Widget _scroll(String name, List<Widget> children) => RefreshIndicator(
+    onRefresh: () => _refreshAll(forceSnapshot: true),
+    child: ListView(
+      key: PageStorageKey('probe-$name'),
+      padding: const EdgeInsets.all(12),
+      physics: const AlwaysScrollableScrollPhysics(),
+      children: children,
+    ),
+  );
 
-    return Row(
+  Widget _stat(String label, String value) => Expanded(
+    child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Expanded(child: systemCard),
-        const SizedBox(width: 8),
-        Expanded(child: diskCard),
+        Text(label, style: secondary),
+        const SizedBox(height: 5),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            value,
+            style: const TextStyle(
+              fontSize: 21,
+              color: ink,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
+
+  List<Widget> _summary(ProbeNode p) {
+    final s = p.snapshot;
+    final sys = s.system;
+    final online = _online ?? (p.status == 'online');
+    final last = _lastRefreshAt;
+    final sla = _sla;
+    return [
+      Panel(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.dns_outlined,
+                  color: online ? blue : muted,
+                  size: 21,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _str(sys['hostname'] ?? p.agentId),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: titleStyle,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Tag(online ? '在线' : '离线', color: online ? success : muted),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              '探针 #${p.id}  ·  ${_str(sys['platform'] ?? p.osType)}',
+              style: secondary,
+            ),
+            const Divider(height: 26),
+            Row(
+              children: [
+                _stat(
+                  '系统运行时长',
+                  _formatUptime(sys['uptime'] ?? sys['uptime_seconds']),
+                ),
+                const SizedBox(width: 12),
+                _stat(
+                  '近 7 天在线率',
+                  sla == null
+                      ? '—'
+                      : '${sla.uptimePercent.toStringAsFixed(2)}%',
+                ),
+              ],
+            ),
+            if (_slaFailed) ...[
+              const SizedBox(height: 6),
+              Text(sla == null ? '暂时无法获取在线率' : '在线率为上次成功获取的数据', style: caption),
+            ],
+          ],
+        ),
+      ),
+      _gap,
+      Panel(
+        title: '资源使用',
+        action: last == null
+            ? null
+            : Text(
+                '更新于 ${_pad2(last.hour)}:${_pad2(last.minute)}:${_pad2(last.second)}',
+                style: caption,
+              ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _usage(
+              'CPU',
+              s.cpu['usage_percent'] ?? s.raw['cpu_usage_percent'],
+              detail: s.cpu['cores'] == null ? '' : '${s.cpu['cores']} 核',
+            ),
+            _gap,
+            _usage(
+              '内存',
+              s.memory['usage_percent'] ?? s.raw['mem_usage_percent'],
+              data: s.memory,
+            ),
+            for (final d in s.disks) ...[
+              _gap,
+              _usage(
+                '磁盘 ${_str(d['mount'])}',
+                d['usage_percent'],
+                data: d,
+                detail: _str(d['fs']),
+              ),
+            ],
+            if (s.disks.isEmpty) ...[
+              _gap,
+              const Text('暂无磁盘数据', style: secondary),
+            ],
+          ],
+        ),
+      ),
+      _gap,
+      Panel(
+        title: '状态记录',
+        child: Column(
+          children: [
+            InfoLine('最后心跳', _formatDateTime(p.lastHeartbeatAt)),
+            InfoLine('最后快照', _formatDateTime(p.lastSnapshotAt)),
+            if (sla != null)
+              InfoLine('7 天在线', _formatUptime(sla.onlineSeconds)),
+          ],
+        ),
+      ),
+    ];
+  }
+
+  Widget _usage(
+    String name,
+    dynamic value, {
+    Map<String, dynamic>? data,
+    String detail = '',
+  }) {
+    final used = data?['used'], total = data?['total'];
+    final fraction =
+        double.tryParse('$value') ??
+        (used != null && _num(total) > 0
+            ? _num(used) * 100 / _num(total)
+            : null);
+    final valid = fraction != null && fraction.isFinite && fraction >= 0;
+    final color = !valid
+        ? muted
+        : fraction >= 90
+        ? danger
+        : fraction >= 75
+        ? amber
+        : blue;
+    final note = [
+      if (detail.isNotEmpty && detail != '-') detail,
+      if (total != null)
+        '${used == null ? '—' : _formatBytes(used)} / ${_formatBytes(total)}',
+    ].join('  ·  ');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                name,
+                style: const TextStyle(
+                  fontWeight: FontWeight.w600,
+                  fontSize: 14,
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              valid ? '${fraction.toStringAsFixed(1)}%' : '暂无数据',
+              style: TextStyle(
+                fontWeight: FontWeight.w600,
+                color: color,
+                fontSize: 14,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 7),
+        LinearProgressIndicator(
+          minHeight: 6,
+          backgroundColor: rule,
+          color: color,
+          value: valid ? (fraction / 100).clamp(0.0, 1.0) : 0,
+        ),
+        if (note.isNotEmpty) ...[
+          const SizedBox(height: 5),
+          Text(note, style: caption),
+        ],
       ],
     );
   }
 
-  Widget _buildPorts(ProbeNode? probe) {
-    final ports = _ports(probe);
-    final isNarrow = MediaQuery.of(context).size.width < 760;
-    const int defaultVisible = 8;
-    final visible = _portsExpanded ? ports : ports.take(defaultVisible).toList();
-    final hasMore = ports.length > defaultVisible;
-
-    return _Panel(
-      title: '端口监听',
-      extra: Text('共 ${ports.length} 条'),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (isNarrow)
-            ...visible.map((p) {
-              final listening = p['listen'] == true;
-              return Container(
-                margin: const EdgeInsets.only(bottom: 8),
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: const Color(0xFFE2E8F0)),
-                  color: const Color(0xFFFAFCFF),
-                ),
-                child: Row(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: listening
-                            ? const Color(0xFFDCFCE7)
-                            : const Color(0xFFFEE2E2),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        '${p['port'] ?? '-'}',
-                        style: TextStyle(
-                          color: listening
-                              ? const Color(0xFF166534)
-                              : const Color(0xFF991B1B),
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '${_str(p['proto'])} · ${listening ? '监听' : '未监听'}',
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w600,
-                              fontSize: 12.5,
-                            ),
-                          ),
-                          Text(
-                            _str(p['process_name']),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 11,
-                              color: Colors.black54,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              );
-            })
-          else
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: DataTable(
-                columns: const [
-                  DataColumn(label: Text('端口')),
-                  DataColumn(label: Text('协议')),
-                  DataColumn(label: Text('状态')),
-                  DataColumn(label: Text('进程')),
-                ],
-                rows: visible
-                    .map(
-                      (p) => DataRow(
-                        cells: [
-                          DataCell(Text('${p['port'] ?? '-'}')),
-                          DataCell(Text(_str(p['proto']))),
-                          DataCell(Text((p['listen'] == true) ? '监听' : '未监听')),
-                          DataCell(Text(_str(p['process_name']))),
-                        ],
-                      ),
-                    )
-                    .toList(),
-              ),
+  List<Widget> _systemPage(ProbeNode p) {
+    final s = p.snapshot, sys = s.system;
+    return [
+      Panel(
+        title: '系统信息',
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            InfoLine('主机名', _str(sys['hostname'])),
+            InfoLine('系统平台', _str(sys['platform'])),
+            InfoLine('内核版本', _str(sys['kernel'] ?? sys['kernel_version'])),
+            InfoLine('系统类型', p.osType),
+            const Divider(height: 18),
+            InfoLine('处理器', _str(s.cpu['model'])),
+            InfoLine('核心数', _str(s.cpu['cores'])),
+            InfoLine(
+              '内存总量',
+              s.memory['total'] == null ? '—' : _formatBytes(s.memory['total']),
             ),
-          if (hasMore)
-            Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton.icon(
-                onPressed: () =>
-                    setState(() => _portsExpanded = !_portsExpanded),
-                icon: Icon(
-                  _portsExpanded
-                      ? Icons.expand_less_rounded
-                      : Icons.expand_more_rounded,
-                ),
-                label: Text(
-                  _portsExpanded
-                      ? '收起端口列表'
-                      : '展开更多端口（默认显示 $defaultVisible 条）',
-                ),
-              ),
-            ),
-        ],
+          ],
+        ),
       ),
-    );
+      _gap,
+      Panel(
+        title: '探针信息',
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            InfoLine('探针 ID', '${p.id}', copy: true),
+            InfoLine('Agent ID', p.agentId, copy: p.agentId.isNotEmpty),
+            InfoLine('创建时间', _formatDateTime(p.createdAt)),
+            if (p.tags.isNotEmpty) ...[
+              _gap,
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [for (final tag in p.tags) Tag(tag)],
+              ),
+            ],
+          ],
+        ),
+      ),
+    ];
   }
 
-  Widget _buildLogCard() {
-    final sourceOptions = const [
-      ('文件日志（logs）', 'file:logs'),
-      ('Linux Journal(system)', 'journal:system'),
-      ('Linux Journal(pveproxy)', 'journal:pveproxy'),
-      ('Windows 系统关键日志', 'eventlog:System:important'),
-      ('Windows 系统全部日志', 'eventlog:System:full'),
-      ('Windows 开关机/崩溃', 'eventlog:System:power'),
-      ('Windows 应用关键日志', 'eventlog:Application:important'),
-      ('Windows Hyper-V 关键日志', 'eventlog:Hyper-V-Worker:important'),
-    ];
-
-    return _Panel(
-      title: '日志查看',
-      extra: Text('状态：${_logRunning ? '运行中' : '已停止'} · ${_logRows.length} 行'),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final narrow = constraints.maxWidth < 760;
-              if (narrow) {
-                return Column(
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: DropdownButtonFormField<String>(
-                            value: _logSource,
-                            decoration: const InputDecoration(
-                              isDense: true,
-                              labelText: '日志源',
-                            ),
-                            items: sourceOptions
-                                .map(
-                                  (e) => DropdownMenuItem(
-                                    value: e.$2,
-                                    child: Text(e.$1, overflow: TextOverflow.ellipsis),
-                                  ),
-                                )
-                                .toList(),
-                            onChanged: (value) =>
-                                setState(() => _logSource = value ?? _logSource),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        SizedBox(
-                          width: 120,
-                          child: DropdownButtonFormField<int>(
-                            value: _logLines,
-                            decoration: const InputDecoration(
-                              isDense: true,
-                              labelText: '行数',
-                            ),
-                            items: const [50, 100, 300, 500, 1000, 2000]
-                                .map((v) => DropdownMenuItem(value: v, child: Text('$v')))
-                                .toList(),
-                            onChanged: (value) =>
-                                setState(() => _logLines = value ?? _logLines),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    TextField(
-                      controller: _keywordCtl,
-                      decoration: const InputDecoration(
-                        isDense: true,
-                        labelText: '关键字过滤',
-                        prefixIcon: Icon(Icons.search),
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: SwitchListTile(
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                            value: _logFollow,
-                            title: const Text('跟随'),
-                            onChanged: (value) =>
-                                setState(() => _logFollow = value),
-                          ),
-                        ),
-                        Expanded(
-                          child: SwitchListTile(
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                            value: _autoScroll,
-                            title: const Text('自动滚动'),
-                            onChanged: (value) =>
-                                setState(() => _autoScroll = value),
-                          ),
-                        ),
-                      ],
-                    ),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        FilledButton.icon(
-                          onPressed: _logLoading ? null : _startLog,
-                          icon: Icon(
-                            _logRunning ? Icons.pause_circle : Icons.play_circle,
-                          ),
-                          label: Text(_logRunning ? '重新开始' : '开始'),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: _logRunning ? _stopLog : null,
-                          icon: const Icon(Icons.stop_circle_outlined),
-                          label: const Text('停止'),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: () => setState(_logRows.clear),
-                          icon: const Icon(Icons.clear_all),
-                          label: const Text('清空'),
-                        ),
-                      ],
-                    ),
-                  ],
-                );
-              }
-              return Wrap(
-                spacing: 8,
-                runSpacing: 8,
+  Widget _portsPage(List<Map<String, dynamic>> ports) {
+    final filtered = ports
+        .where(
+          (r) =>
+              (!_listeningOnly || r['listen'] == true) &&
+              '${r['port']} ${r['proto']} ${r['process_name']}'
+                  .toLowerCase()
+                  .contains(_portSearch.trim().toLowerCase()),
+        )
+        .toList();
+    return RefreshIndicator(
+      onRefresh: () => _refreshAll(forceSnapshot: true),
+      child: ListView.builder(
+        key: const PageStorageKey('probe-ports'),
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(12),
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        itemCount: 1 + math.max(1, filtered.length),
+        itemBuilder: (_, index) {
+          if (index == 0) {
+            return Panel(
+              padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+              child: Column(
                 children: [
-                  SizedBox(
-                    width: 260,
-                    child: DropdownButtonFormField<String>(
-                      value: _logSource,
-                      decoration: const InputDecoration(
-                        isDense: true,
-                        labelText: '日志源',
+                  TextField(
+                    controller: _portCtl,
+                    onChanged: (v) => setState(() => _portSearch = v),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      hintText: '端口、协议或进程',
+                      prefixIcon: const Icon(Icons.search, size: 19),
+                      suffixIcon: _portSearch.isEmpty
+                          ? null
+                          : IconButton(
+                              tooltip: '清空搜索',
+                              icon: const Icon(Icons.close, size: 17),
+                              onPressed: () {
+                                _portCtl.clear();
+                                setState(() => _portSearch = '');
+                              },
+                            ),
+                    ),
+                  ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text('共 ${filtered.length} 条', style: secondary),
                       ),
-                      items: sourceOptions
-                          .map(
-                            (e) => DropdownMenuItem(value: e.$2, child: Text(e.$1)),
-                          )
-                          .toList(),
-                      onChanged: (value) =>
-                          setState(() => _logSource = value ?? _logSource),
-                    ),
-                  ),
-                  SizedBox(
-                    width: 180,
-                    child: TextField(
-                      controller: _keywordCtl,
-                      decoration: const InputDecoration(
-                        isDense: true,
-                        labelText: '关键字过滤',
+                      const Text('仅看监听', style: secondary),
+                      Switch(
+                        value: _listeningOnly,
+                        onChanged: (v) => setState(() => _listeningOnly = v),
                       ),
-                    ),
-                  ),
-                  SizedBox(
-                    width: 120,
-                    child: DropdownButtonFormField<int>(
-                      value: _logLines,
-                      decoration: const InputDecoration(
-                        isDense: true,
-                        labelText: '行数',
-                      ),
-                      items: const [50, 100, 300, 500, 1000, 2000]
-                          .map((v) => DropdownMenuItem(value: v, child: Text('$v')))
-                          .toList(),
-                      onChanged: (value) =>
-                          setState(() => _logLines = value ?? _logLines),
-                    ),
-                  ),
-                  SizedBox(
-                    width: 120,
-                    child: SwitchListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      value: _logFollow,
-                      title: const Text('跟随'),
-                      onChanged: (value) => setState(() => _logFollow = value),
-                    ),
-                  ),
-                  SizedBox(
-                    width: 140,
-                    child: SwitchListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      value: _autoScroll,
-                      title: const Text('自动滚动'),
-                      onChanged: (value) => setState(() => _autoScroll = value),
-                    ),
-                  ),
-                  FilledButton.icon(
-                    onPressed: _logLoading ? null : _startLog,
-                    icon: Icon(
-                      _logRunning ? Icons.pause_circle : Icons.play_circle,
-                    ),
-                    label: Text(_logRunning ? '重新开始' : '开始'),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: _logRunning ? _stopLog : null,
-                    icon: const Icon(Icons.stop_circle_outlined),
-                    label: const Text('停止'),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: () => setState(_logRows.clear),
-                    icon: const Icon(Icons.clear_all),
-                    label: const Text('清空'),
+                    ],
                   ),
                 ],
-              );
-            },
-          ),
-          const SizedBox(height: 8),
-          Container(
-            width: double.infinity,
-            decoration: BoxDecoration(
-              gradient: const LinearGradient(
-                colors: [Color(0xFF0B1220), Color(0xFF111827)],
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
               ),
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: const Color(0xFF1E293B)),
-            ),
+            );
+          }
+          if (filtered.isEmpty) {
+            return Panel(
+              child: Center(
+                child: Text(
+                  ports.isEmpty ? '暂无端口数据' : '没有匹配的端口',
+                  style: secondary,
+                ),
+              ),
+            );
+          }
+          final r = filtered[index - 1];
+          final listening = r['listen'] == true;
+          return Container(
+            color: Colors.white,
+            padding: const EdgeInsets.symmetric(horizontal: 14),
             child: Column(
               children: [
-                Container(
-                  height: 30,
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  decoration: const BoxDecoration(
-                    border: Border(
-                      bottom: BorderSide(color: Color(0xFF1F2937)),
-                    ),
-                  ),
+                const Divider(height: 1),
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 12),
                   child: Row(
                     children: [
-                      const _Dot(Color(0xFFF87171)),
-                      const SizedBox(width: 5),
-                      const _Dot(Color(0xFFFBBF24)),
-                      const SizedBox(width: 5),
-                      const _Dot(Color(0xFF34D399)),
-                      const SizedBox(width: 10),
-                      Text(
-                        _logSource,
-                        style: const TextStyle(
-                          color: Color(0xFF94A3B8),
-                          fontSize: 11,
-                          fontFamily: 'monospace',
+                      SizedBox(
+                        width: 65,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(_str(r['port']), style: titleStyle),
+                            Text(
+                              _str(r['proto']).toUpperCase(),
+                              style: caption,
+                            ),
+                          ],
                         ),
                       ),
-                      const Spacer(),
-                      Text(
-                        'lines: ${_logRows.length}',
-                        style: const TextStyle(
-                          color: Color(0xFF64748B),
-                          fontSize: 11,
-                          fontFamily: 'monospace',
+                      Expanded(
+                        child: Text(
+                          _str(r['process_name']),
+                          style: const TextStyle(fontSize: 14),
                         ),
+                      ),
+                      const SizedBox(width: 6),
+                      Tag(
+                        listening ? '监听中' : '未监听',
+                        color: listening ? success : muted,
                       ),
                     ],
                   ),
                 ),
-                SizedBox(
-                  height: 220,
-                  child: _logRows.isEmpty
-                      ? const Center(
-                          child: Text(
-                            '暂无日志输出，点击“开始”获取日志',
-                            style: TextStyle(color: Color(0xFF94A3B8)),
-                          ),
-                        )
-                      : ListView.builder(
-                          controller: _logScrollCtl,
-                          itemCount: _logRows.length,
-                          itemBuilder: (context, index) {
-                            final line = _logRows[index];
-                            return Container(
-                              color: index.isEven
-                                  ? Colors.transparent
-                                  : const Color(0x220F172A),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 1.2,
-                              ),
-                              child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  SizedBox(
-                                    width: 34,
-                                    child: Text(
-                                      '${index + 1}'.padLeft(4, ' '),
-                                      style: const TextStyle(
-                                        color: Color(0xFF64748B),
-                                        fontFamily: 'monospace',
-                                        fontSize: 10.5,
-                                      ),
-                                    ),
-                                  ),
-                                  Expanded(
-                                    child: Text(
-                                      line,
-                                      style: TextStyle(
-                                        color: _logColor(line),
-                                        fontFamily: 'monospace',
-                                        fontSize: 11,
-                                        height: 1.25,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            );
-                          },
-                        ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  static const _sources = <String, String>{
+    'file:logs': '文件日志（logs）',
+    'journal:system': 'Linux Journal (system)',
+    'journal:pveproxy': 'Linux Journal (pveproxy)',
+    'eventlog:System:important': 'Windows 系统关键日志',
+    'eventlog:System:full': 'Windows 系统全部日志',
+    'eventlog:System:power': 'Windows 开关机与崩溃',
+    'eventlog:Application:important': 'Windows 应用关键日志',
+    'eventlog:Hyper-V-Worker:important': 'Windows Hyper-V 关键日志',
+  };
+
+  Future<void> _configureLog() async {
+    var source = _logSource,
+        lines = _logLines,
+        follow = _logFollow,
+        auto = _autoScroll,
+        keyword = _keywordCtl.text;
+    final saved = await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, update) => SingleChildScrollView(
+          padding: EdgeInsets.fromLTRB(
+            16,
+            18,
+            16,
+            16 + MediaQuery.viewInsetsOf(ctx).bottom,
+          ),
+          child: SafeArea(
+            top: false,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text('日志设置', style: titleStyle),
+                const SizedBox(height: 22),
+                DropdownButtonFormField<String>(
+                  isExpanded: true,
+                  initialValue: source,
+                  decoration: const InputDecoration(labelText: '日志来源'),
+                  items: [
+                    for (final e in _sources.entries)
+                      DropdownMenuItem(
+                        value: e.key,
+                        child: Text(e.value, overflow: TextOverflow.ellipsis),
+                      ),
+                  ],
+                  onChanged: (v) => update(() => source = v ?? source),
+                ),
+                _gap,
+                DropdownButtonFormField<int>(
+                  initialValue: lines,
+                  decoration: const InputDecoration(labelText: '读取行数'),
+                  items: [
+                    for (final n in [50, 100, 300, 500, 1000, 2000])
+                      DropdownMenuItem(value: n, child: Text('$n 行')),
+                  ],
+                  onChanged: (v) => update(() => lines = v ?? lines),
+                ),
+                _gap,
+                TextFormField(
+                  initialValue: keyword,
+                  decoration: const InputDecoration(
+                    labelText: '关键字过滤',
+                    prefixIcon: Icon(Icons.search, size: 18),
+                  ),
+                  onChanged: (v) => keyword = v,
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: follow,
+                  title: const Text('持续跟随'),
+                  onChanged: (v) => update(() => follow = v),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: auto,
+                  title: const Text('自动滚动'),
+                  onChanged: (v) => update(() => auto = v),
+                ),
+                _gap,
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () => Navigator.pop(ctx),
+                        child: const Text('取消'),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: FilledButton(
+                        onPressed: () => Navigator.pop(ctx, true),
+                        child: Text(_logRunning ? '应用并重连' : '应用'),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
           ),
-        ],
+        ),
       ),
     );
+    if (saved != true || !mounted) return;
+    setState(() {
+      _logSource = source;
+      _logLines = lines;
+      _logFollow = follow;
+      _autoScroll = auto;
+      _keywordCtl.text = keyword.trim();
+    });
+    if (_logRunning) await _startLog();
   }
 
-  Map<String, dynamic> _system(ProbeNode? probe) =>
-      probe?.snapshot.system ?? const {};
-  Map<String, dynamic> _cpu(ProbeNode? probe) =>
-      probe?.snapshot.cpu ?? const {};
-  Map<String, dynamic> _memory(ProbeNode? probe) =>
-      probe?.snapshot.memory ?? const {};
-  List<Map<String, dynamic>> _disks(ProbeNode? probe) =>
-      probe?.snapshot.disks ?? const [];
-  List<Map<String, dynamic>> _ports(ProbeNode? probe) =>
-      probe?.snapshot.ports ?? const [];
-
-  Widget _kv(String k, String v) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 84,
-            child: Text(k, style: const TextStyle(color: Colors.black54)),
+  Widget _logsPage() => Column(
+    children: [
+      Panel(
+        padding: const EdgeInsets.fromLTRB(14, 8, 14, 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    _sources[_logSource]!,
+                    style: titleStyle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: _logLoading ? null : _configureLog,
+                  icon: const Icon(Icons.tune, size: 17),
+                  label: const Text('日志设置'),
+                ),
+              ],
+            ),
+            Text(
+              [
+                '最近 $_logLines 行',
+                _logFollow ? '持续跟随' : '单次读取',
+                if (_keywordCtl.text.isNotEmpty) '筛选 ${_keywordCtl.text}',
+              ].join(' · '),
+              style: secondary,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+            _gap,
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton(
+                    onPressed: _logLoading
+                        ? null
+                        : _logRunning
+                        ? _stopLog
+                        : _startLog,
+                    child: Text(
+                      _logLoading
+                          ? '连接中…'
+                          : _logRunning
+                          ? '停止读取'
+                          : '开始读取',
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                OutlinedButton(
+                  onPressed: _logRows.isEmpty
+                      ? null
+                      : () => setState(_logRows.clear),
+                  child: const Text('清空'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      Expanded(
+        child: ColoredBox(
+          color: const Color(0xff161c27),
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 10,
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.circle,
+                      size: 8,
+                      color: _logRunning
+                          ? const Color(0xff35d991)
+                          : Colors.white38,
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      _logRunning ? '读取中' : '未连接',
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                      ),
+                    ),
+                    const Spacer(),
+                    Text(
+                      '${_logRows.length} 行',
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: _logRows.isEmpty
+                    ? const Center(
+                        child: Text(
+                          '暂无日志输出',
+                          style: TextStyle(color: Colors.white54),
+                        ),
+                      )
+                    : ListView.builder(
+                        controller: _logScrollCtl,
+                        itemCount: _logRows.length,
+                        padding: const EdgeInsets.only(bottom: 16),
+                        itemBuilder: (ctx, i) {
+                          final line = _logRows[i];
+                          return Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 2,
+                            ),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                SizedBox(
+                                  width: 38,
+                                  child: Text(
+                                    '${i + 1}',
+                                    style: const TextStyle(
+                                      color: Colors.white38,
+                                      fontSize: 12,
+                                      fontFamily: 'monospace',
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  child: Text(
+                                    line,
+                                    style: TextStyle(
+                                      color: _logColor(line),
+                                      height: 1.45,
+                                      fontSize: 12,
+                                      fontFamily: 'monospace',
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+              ),
+            ],
           ),
-          Expanded(child: Text(v)),
-        ],
+        ),
       ),
-    );
-  }
+    ],
+  );
 
   Color _logColor(String line) {
     final s = line.toLowerCase();
@@ -1031,10 +1013,10 @@ class _ProbeDetailScreenState extends State<ProbeDetailScreen> {
   }
 
   String _normalizeDotNetDate(String input) {
-    final re = RegExp(r'/Date\\((\\d+)(?:[+-]\\d+)?\\)/');
+    final re = RegExp(r'/Date\((\d+)(?:[+-]\d+)?\)/');
     return input.replaceAllMapped(re, (m) {
       final ms = int.tryParse(m.group(1) ?? '');
-      if (ms == null) return m.group(0) ?? '';
+      if (ms == null || ms.abs() > 8640000000000000) return m.group(0) ?? '';
       return _formatDateTime(
         DateTime.fromMillisecondsSinceEpoch(ms).toIso8601String(),
       );
@@ -1049,31 +1031,13 @@ class _ProbeDetailScreenState extends State<ProbeDetailScreen> {
     return '${l.year}-${_pad2(l.month)}-${_pad2(l.day)} ${_pad2(l.hour)}:${_pad2(l.minute)}:${_pad2(l.second)}';
   }
 
-  String _formatDateShort(String raw) {
-    if (raw.isEmpty) return '-';
-    final dt = DateTime.tryParse(raw);
-    if (dt == null) return raw;
-    final l = dt.toLocal();
-    return '${_pad2(l.month)}-${_pad2(l.day)} ${_pad2(l.hour)}:${_pad2(l.minute)}';
-  }
-
-  String _fromNow(String raw) {
-    if (raw.isEmpty) return '-';
-    final dt = DateTime.tryParse(raw);
-    if (dt == null) return '-';
-    final diff = DateTime.now().difference(dt.toLocal());
-    if (diff.inDays > 0) return '${diff.inDays}天前';
-    if (diff.inHours > 0) return '${diff.inHours}小时前';
-    if (diff.inMinutes > 0) return '${diff.inMinutes}分钟前';
-    return '${diff.inSeconds}秒前';
-  }
-
   String _formatUptime(dynamic value) {
     final sec = _num(value).toInt();
     if (sec <= 0) return '-';
     final day = sec ~/ 86400;
     final hour = (sec % 86400) ~/ 3600;
     final min = (sec % 3600) ~/ 60;
+    if (sec < 60) return '$sec秒';
     if (day > 0) return '$day天 $hour小时';
     return '$hour小时 $min分';
   }
@@ -1103,377 +1067,4 @@ class _ProbeDetailScreenState extends State<ProbeDetailScreen> {
   }
 
   String _pad2(int v) => v.toString().padLeft(2, '0');
-}
-
-class _MetricItem {
-  final String title;
-  final String value;
-  final String subtitle;
-  final IconData icon;
-
-  const _MetricItem(this.title, this.value, this.subtitle, this.icon);
-}
-
-class _MetricCard extends StatelessWidget {
-  const _MetricCard({required this.item});
-
-  final _MetricItem item;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 0),
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(14),
-        color: Colors.white,
-        border: Border.all(color: const Color(0xFFE2E8F0)),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x120F172A),
-            blurRadius: 10,
-            offset: Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            width: 30,
-            height: 30,
-            decoration: BoxDecoration(
-              color: const Color(0xFFEAF4FF),
-              borderRadius: BorderRadius.circular(9),
-            ),
-            child: Icon(item.icon, size: 16, color: const Color(0xFF1E88E5)),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            item.title,
-            style: const TextStyle(fontSize: 11, color: Colors.black54),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            item.value,
-            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            item.subtitle,
-            style: const TextStyle(fontSize: 11, color: Colors.black54),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ResourceCard extends StatelessWidget {
-  const _ResourceCard({
-    required this.title,
-    required this.percent,
-    required this.detail1,
-    required this.detail2,
-  });
-
-  final String title;
-  final double percent;
-  final String detail1;
-  final String detail2;
-
-  @override
-  Widget build(BuildContext context) {
-    final v = percent.clamp(0, 100).toDouble();
-    final color = v < 60
-        ? const Color(0xFF2E7D32)
-        : v < 85
-        ? const Color(0xFFEF6C00)
-        : const Color(0xFFD32F2F);
-
-    return Container(
-      padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(14),
-        color: Colors.white,
-        border: Border.all(color: const Color(0xFFE2E8F0)),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x120F172A),
-            blurRadius: 10,
-            offset: Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SizedBox(
-                width: 98,
-                height: 64,
-                child: _UsageGauge(value: v, color: color),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w700,
-                        fontSize: 12.5,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: 4),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: [
-                        _DensePill(text: '${v.toStringAsFixed(1)}%', color: color),
-                        _DensePill(text: detail1, color: const Color(0xFF475569)),
-                        _DensePill(text: detail2, color: const Color(0xFF64748B)),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _DensePill extends StatelessWidget {
-  final String text;
-  final Color color;
-  const _DensePill({required this.text, required this.color});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2.5),
-      decoration: BoxDecoration(
-        color: color.withOpacity(0.10),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      constraints: const BoxConstraints(minHeight: 20),
-      child: Text(
-        text,
-        style: TextStyle(
-          color: color,
-          fontSize: 10.5,
-          fontWeight: FontWeight.w600,
-        ),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
-    );
-  }
-}
-
-class _UsageGauge extends StatelessWidget {
-  final double value;
-  final Color color;
-  const _UsageGauge({required this.value, required this.color});
-
-  @override
-  Widget build(BuildContext context) {
-    return CustomPaint(
-      painter: _UsageGaugePainter(value: value, color: color),
-      child: const SizedBox.expand(),
-    );
-  }
-}
-
-class _UsageGaugePainter extends CustomPainter {
-  final double value;
-  final Color color;
-  const _UsageGaugePainter({required this.value, required this.color});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final v = value.clamp(0, 100).toDouble();
-    final center = Offset(size.width / 2, size.height * 0.9);
-    final radius = math.min(size.width * 0.42, size.height * 0.9);
-    const start = math.pi;
-    const totalSweep = math.pi;
-    final sweep = totalSweep * (v / 100);
-
-    final base = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 8
-      ..strokeCap = StrokeCap.round
-      ..color = const Color(0xFFE2E8F0);
-    canvas.drawArc(
-      Rect.fromCircle(center: center, radius: radius),
-      start,
-      totalSweep,
-      false,
-      base,
-    );
-
-    final active = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 8
-      ..strokeCap = StrokeCap.round
-      ..shader = LinearGradient(
-        colors: [color.withOpacity(0.7), color],
-        begin: Alignment.centerLeft,
-        end: Alignment.centerRight,
-      ).createShader(
-        Rect.fromCircle(center: center, radius: radius),
-      );
-    canvas.drawArc(
-      Rect.fromCircle(center: center, radius: radius),
-      start,
-      sweep,
-      false,
-      active,
-    );
-
-    final tickPaint = Paint()
-      ..color = const Color(0xFFCBD5E1)
-      ..strokeWidth = 1.3;
-    for (var i = 0; i <= 10; i++) {
-      final a = start + totalSweep * (i / 10);
-      final p1 = Offset(
-        center.dx + math.cos(a) * (radius - 2),
-        center.dy + math.sin(a) * (radius - 2),
-      );
-      final p2 = Offset(
-        center.dx + math.cos(a) * (radius - 8),
-        center.dy + math.sin(a) * (radius - 8),
-      );
-      canvas.drawLine(p1, p2, tickPaint);
-    }
-
-    final needleAngle = start + sweep;
-    final needleEnd = Offset(
-      center.dx + math.cos(needleAngle) * (radius - 14),
-      center.dy + math.sin(needleAngle) * (radius - 14),
-    );
-    final needle = Paint()
-      ..color = const Color(0xFF334155)
-      ..strokeWidth = 2.2
-      ..strokeCap = StrokeCap.round;
-    canvas.drawLine(center, needleEnd, needle);
-    canvas.drawCircle(center, 3.5, Paint()..color = const Color(0xFF334155));
-
-    final tp = TextPainter(
-      text: TextSpan(
-        text: '${v.toStringAsFixed(1)}%',
-        style: TextStyle(
-          color: color,
-          fontSize: 12,
-          fontWeight: FontWeight.w800,
-        ),
-      ),
-      textDirection: TextDirection.ltr,
-      maxLines: 1,
-    )..layout(minWidth: 0, maxWidth: size.width);
-    tp.paint(
-      canvas,
-      Offset((size.width - tp.width) / 2, size.height * 0.50),
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant _UsageGaugePainter oldDelegate) {
-    return oldDelegate.value != value || oldDelegate.color != color;
-  }
-}
-
-class _Panel extends StatelessWidget {
-  const _Panel({required this.title, required this.child, this.extra});
-
-  final String title;
-  final Widget child;
-  final Widget? extra;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(14),
-        color: Colors.white,
-        border: Border.all(color: const Color(0xFFE2E8F0)),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x120F172A),
-            blurRadius: 10,
-            offset: Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  title,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w700,
-                    fontSize: 14,
-                  ),
-                ),
-              ),
-              if (extra != null) extra!,
-            ],
-          ),
-          const SizedBox(height: 6),
-          child,
-        ],
-      ),
-    );
-  }
-}
-
-class _StatusPill extends StatelessWidget {
-  const _StatusPill({required this.status});
-
-  final String status;
-
-  @override
-  Widget build(BuildContext context) {
-    final online = status.toLowerCase() == 'online';
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.2),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: Colors.white24),
-      ),
-      child: Text(
-        online ? '在线' : '离线',
-        style: const TextStyle(
-          color: Colors.white,
-          fontWeight: FontWeight.w600,
-        ),
-      ),
-    );
-  }
-}
-
-class _Dot extends StatelessWidget {
-  final Color color;
-  const _Dot(this.color);
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: 7,
-      height: 7,
-      decoration: BoxDecoration(color: color, borderRadius: BorderRadius.circular(8)),
-    );
-  }
 }

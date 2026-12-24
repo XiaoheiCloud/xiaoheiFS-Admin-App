@@ -1,3 +1,6 @@
+import '../widgets/records.dart';
+import '../services/list_query.dart';
+import '../widgets/console.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -19,7 +22,7 @@ class _RealnameRecordsScreenState extends State<RealnameRecordsScreen> {
   final TextEditingController _userIdCtl = TextEditingController();
 
   int _page = 1;
-  int _pageSize = 20;
+  final int _pageSize = 20;
   int _total = 0;
   List<_RealnameRecord> _items = [];
 
@@ -32,7 +35,7 @@ class _RealnameRecordsScreenState extends State<RealnameRecordsScreen> {
         client?.apiKey != _client?.apiKey) {
       _client = client;
       if (client != null) {
-        _load(showSpinner: true);
+        _load();
       }
     }
   }
@@ -43,54 +46,42 @@ class _RealnameRecordsScreenState extends State<RealnameRecordsScreen> {
     super.dispose();
   }
 
-  Future<void> _load({bool showSpinner = false}) async {
+  int generation = 0;
+  String? error;
+  Future<void> _load() async {
     final client = _client;
     if (client == null) return;
-    if (showSpinner) {
-      setState(() => _loading = true);
-    } else {
+    final current = ++generation,
+        status = _statusFilter,
+        uid = _userIdCtl.text.trim();
+    setState(() {
       _loading = true;
-    }
+      error = null;
+    });
     try {
-      final query = <String, String>{
-        'limit': _pageSize.toString(),
-        'offset': ((_page - 1) * _pageSize).toString(),
-      };
-      final userId = _userIdCtl.text.trim();
-      if (userId.isNotEmpty) {
-        query['user_id'] = userId;
-      }
-      final resp = await client.getJson(
+      final data = await listQuery<_RealnameRecord>(
+        client,
         '/admin/api/v1/realname/records',
-        query: query,
+        _RealnameRecord.fromJson,
+        limit: _pageSize,
+        offset: (_page - 1) * _pageSize,
+        query: {if (uid.isNotEmpty) 'user_id': uid},
+        matches: status.isEmpty ? null : (row) => row.status == status,
+        cancelled: () => !mounted || generation != current,
       );
-      var rows = (resp['items'] as List<dynamic>? ?? [])
-          .whereType<Map<String, dynamic>>()
-          .map(_RealnameRecord.fromJson)
-          .toList();
-      if (_statusFilter.isNotEmpty) {
-        rows = rows.where((e) => e.status == _statusFilter).toList();
+      if (mounted && generation == current) {
+        setState(() {
+          _items = data.items;
+          _total = data.total;
+        });
       }
-      if (!mounted) return;
-      setState(() {
-        _items = rows;
-        _total = _asInt(resp['total']);
-        _loading = false;
-      });
     } catch (e) {
-      if (!mounted) return;
-      setState(() => _loading = false);
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('加载失败：$e')));
+      if (mounted && generation == current) {
+        setState(() => error = readFailure(e, '加载失败，请重试'));
+      }
+    } finally {
+      if (mounted && generation == current) setState(() => _loading = false);
     }
-  }
-
-  int _asInt(dynamic value) {
-    if (value is int) return value;
-    if (value is double) return value.toInt();
-    if (value is String) return int.tryParse(value) ?? 0;
-    return 0;
   }
 
   Future<void> _updateStatus(
@@ -100,6 +91,15 @@ class _RealnameRecordsScreenState extends State<RealnameRecordsScreen> {
   }) async {
     final client = _client;
     if (client == null || _submitting) return;
+    if (status == 'verified' &&
+        (!await confirmAction(
+              context,
+              '通过实名认证',
+              '确认已核对用户 #${item.userId} 的实名资料？',
+            ) ||
+            !mounted)) {
+      return;
+    }
     setState(() => _submitting = true);
     try {
       await client.patchJson(
@@ -184,216 +184,114 @@ class _RealnameRecordsScreenState extends State<RealnameRecordsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final totalPages = (_total / _pageSize).ceil();
+    void search() {
+      _page = 1;
+      _load();
+    }
+
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('实名认证记录'),
-        actions: [
-          IconButton(
-            onPressed: _loading ? null : () => _load(showSpinner: true),
-            icon: const Icon(Icons.refresh),
-          ),
-        ],
-      ),
-      body: Stack(
+      appBar: AppBar(title: const Text('实名认证')),
+      body: Records(
+        title: '认证记录',
+        page: _page,
+        total: _total,
+        pageSize: _pageSize,
+        busy: _loading,
+        refresh: _load,
+        error: error,
+        onPage: (p) {
+          _page = p;
+          _load();
+        },
+        filters: Filters(
+          controller: _userIdCtl,
+          hint: '搜索用户 ID',
+          onSearch: search,
+          status: _statusFilter,
+          choices: const {
+            '': '全部',
+            'pending': '待审核',
+            'verified': '已通过',
+            'rejected': '已拒绝',
+          },
+          onStatus: (v) {
+            _statusFilter = v;
+            search();
+          },
+          reset: () {
+            _userIdCtl.clear();
+            _statusFilter = '';
+            search();
+          },
+        ),
         children: [
-          RefreshIndicator(
-            onRefresh: _load,
-            child: ListView(
-              physics: const AlwaysScrollableScrollPhysics(),
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 16),
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: const Color(0xFFE5EAF2)),
-                  ),
-                  child: Column(
-                    children: [
-                      TextField(
-                        controller: _userIdCtl,
-                        keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(
-                          prefixIcon: Icon(Icons.search),
-                          hintText: '按用户 ID 过滤（可空）',
+          for (final item in _items)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Panel(
+                title: item.realName.isEmpty
+                    ? '用户 #${item.userId}'
+                    : item.realName,
+                action: Tag(
+                  switch (item.status) {
+                    'pending' => '待审核',
+                    'verified' => '已通过',
+                    'rejected' => '已拒绝',
+                    _ => item.status,
+                  },
+                  color: item.status == 'verified'
+                      ? success
+                      : item.status == 'rejected'
+                      ? danger
+                      : amber,
+                ),
+                child: Column(
+                  children: [
+                    InfoLine('用户 ID', '${item.userId}'),
+                    ExpansionTile(
+                      key: PageStorageKey(('realname', item.id, item.userId)),
+                      tilePadding: EdgeInsets.zero,
+                      dense: true,
+                      title: const Text('查看证件号码', style: secondary),
+                      children: [
+                        SelectionArea(
+                          child: Text(
+                            item.idNumber.isEmpty ? '未提供' : item.idNumber,
+                          ),
                         ),
-                        onSubmitted: (_) {
-                          _page = 1;
-                          _load();
-                        },
-                      ),
-                      const SizedBox(height: 8),
-                      SizedBox(
-                        height: 36,
-                        child: ListView(
-                          scrollDirection: Axis.horizontal,
+                      ],
+                    ),
+                    InfoLine('认证来源', item.provider),
+                    InfoLine('申请时间', _fmt(item.createdAt)),
+                    if (item.verifiedAt.isNotEmpty)
+                      InfoLine('通过时间', _fmt(item.verifiedAt)),
+                    if (item.reason.isNotEmpty) InfoLine('原因', item.reason),
+                    if (item.status != 'verified')
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: Wrap(
+                          spacing: 8,
                           children: [
-                            _StatusChip(
-                              label: '全部',
-                              selected: _statusFilter.isEmpty,
-                              onTap: () {
-                                setState(() => _statusFilter = '');
-                                _load();
-                              },
+                            OutlinedButton(
+                              onPressed: _submitting
+                                  ? null
+                                  : () => _reject(item),
+                              child: const Text('驳回'),
                             ),
-                            _StatusChip(
-                              label: '待审核',
-                              selected: _statusFilter == 'pending',
-                              onTap: () {
-                                setState(() => _statusFilter = 'pending');
-                                _load();
-                              },
-                            ),
-                            _StatusChip(
-                              label: '已通过',
-                              selected: _statusFilter == 'verified',
-                              onTap: () {
-                                setState(() => _statusFilter = 'verified');
-                                _load();
-                              },
-                            ),
-                            _StatusChip(
-                              label: '已拒绝',
-                              selected: _statusFilter == 'rejected',
-                              onTap: () {
-                                setState(() => _statusFilter = 'rejected');
-                                _load();
-                              },
+                            FilledButton(
+                              onPressed: _submitting
+                                  ? null
+                                  : () => _updateStatus(item, 'verified'),
+                              child: const Text('通过认证'),
                             ),
                           ],
                         ),
                       ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 10),
-                if (_items.isEmpty && !_loading)
-                  const Center(
-                    child: Padding(
-                      padding: EdgeInsets.only(top: 40),
-                      child: Text('暂无实名认证记录'),
-                    ),
-                  )
-                else
-                  ..._items.map(
-                    (item) => _RecordCard(
-                      item: item,
-                      submitting: _submitting,
-                      onApprove: () => _updateStatus(item, 'verified'),
-                      onReject: () => _reject(item),
-                    ),
-                  ),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        '第 $_page / ${totalPages == 0 ? 1 : totalPages} 页 · 共 $_total 条',
-                      ),
-                    ),
-                    OutlinedButton(
-                      onPressed: _page > 1
-                          ? () {
-                              setState(() => _page -= 1);
-                              _load();
-                            }
-                          : null,
-                      child: const Text('上一页'),
-                    ),
-                    const SizedBox(width: 8),
-                    OutlinedButton(
-                      onPressed: _page * _pageSize < _total
-                          ? () {
-                              setState(() => _page += 1);
-                              _load();
-                            }
-                          : null,
-                      child: const Text('下一页'),
-                    ),
                   ],
                 ),
-              ],
-            ),
-          ),
-          if (_loading)
-            const Positioned(
-              left: 0,
-              right: 0,
-              top: 0,
-              child: LinearProgressIndicator(minHeight: 2),
+              ),
             ),
         ],
-      ),
-    );
-  }
-}
-
-class _RecordCard extends StatelessWidget {
-  final _RealnameRecord item;
-  final bool submitting;
-  final VoidCallback onApprove;
-  final VoidCallback onReject;
-
-  const _RecordCard({
-    required this.item,
-    required this.submitting,
-    required this.onApprove,
-    required this.onReject,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final canReview = item.status != 'verified';
-    return Card(
-      margin: const EdgeInsets.only(bottom: 10),
-      child: Padding(
-        padding: const EdgeInsets.all(10),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    item.realName.isEmpty ? '-' : item.realName,
-                    style: const TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-                _StatusBadge(status: item.status),
-              ],
-            ),
-            const SizedBox(height: 4),
-            Text('用户 ID：${item.userId}'),
-            Text('证件号：${item.idNumber.isEmpty ? '-' : item.idNumber}'),
-            Text('认证来源：${item.provider.isEmpty ? '-' : item.provider}'),
-            Text('申请时间：${_fmt(item.createdAt)}'),
-            Text('通过时间：${_fmt(item.verifiedAt)}'),
-            if (item.reason.isNotEmpty) Text('原因：${item.reason}'),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: FilledButton(
-                    onPressed: (submitting || !canReview) ? null : onApprove,
-                    child: const Text('通过'),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: (submitting || !canReview) ? null : onReject,
-                    child: const Text('驳回'),
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
       ),
     );
   }
@@ -405,78 +303,6 @@ class _RecordCard extends StatelessWidget {
     final local = dt.toLocal();
     String p(int v) => v.toString().padLeft(2, '0');
     return '${local.year}-${p(local.month)}-${p(local.day)} ${p(local.hour)}:${p(local.minute)}';
-  }
-}
-
-class _StatusBadge extends StatelessWidget {
-  final String status;
-
-  const _StatusBadge({required this.status});
-
-  @override
-  Widget build(BuildContext context) {
-    final (text, color) = switch (status) {
-      'verified' => ('已通过', const Color(0xFF2E7D32)),
-      'rejected' => ('已拒绝', const Color(0xFFD32F2F)),
-      'pending' => ('待审核', const Color(0xFFEF6C00)),
-      _ => (status.isEmpty ? '未知' : status, Colors.black54),
-    };
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withOpacity(0.12),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Text(
-        text,
-        style: TextStyle(
-          color: color,
-          fontWeight: FontWeight.w600,
-          fontSize: 12,
-        ),
-      ),
-    );
-  }
-}
-
-class _StatusChip extends StatelessWidget {
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  const _StatusChip({
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final c = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.only(right: 8),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(999),
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(999),
-            color: selected ? c.primaryContainer : Colors.white,
-            border: Border.all(
-              color: selected ? c.primary : const Color(0xFFD7DFEB),
-            ),
-          ),
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 12,
-              color: selected ? c.primary : c.onSurface,
-            ),
-          ),
-        ),
-      ),
-    );
   }
 }
 

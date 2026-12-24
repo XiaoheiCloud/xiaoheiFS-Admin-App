@@ -1,3 +1,7 @@
+import 'dart:math' as math;
+import '../widgets/console.dart';
+import '../widgets/records.dart';
+import '../services/list_query.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -46,180 +50,181 @@ class _UsersScreenState extends State<UsersScreen> {
     super.dispose();
   }
 
+  int generation = 0;
+  String? error;
   Future<void> _load(ApiClient client, {bool showSpinner = false}) async {
-    if (showSpinner) {
-      setState(() => _loading = true);
-    } else {
+    final current = ++generation;
+    final key = _keywordController.text.trim().toLowerCase();
+    final status = _statusFilter;
+    setState(() {
       _loading = true;
-    }
+      error = null;
+    });
     try {
-      final query = <String, String>{
-        'limit': _pageSize.toString(),
-        'offset': ((_page - 1) * _pageSize).toString(),
-      };
-      final resp = await client.getJson('/admin/api/v1/users', query: query);
-      var items = (resp['items'] as List<dynamic>? ?? [])
-          .map((e) => UserItem.fromJson(e as Map<String, dynamic>))
-          .where((e) => e.role != 'admin')
-          .toList();
-      _total = (resp['total'] as int?) ?? items.length;
-      final kw = _keywordController.text.trim();
-      if (kw.isNotEmpty) {
-        items = items
-            .where(
-              (e) =>
-                  e.id.toString().contains(kw) ||
-                  e.username.contains(kw) ||
-                  e.email.contains(kw) ||
-                  e.phone.contains(kw),
-            )
-            .toList();
-      }
-      if (_statusFilter.isNotEmpty) {
-        items = items.where((e) => e.status == _statusFilter).toList();
-      }
-      if (mounted) {
+      final result = await listQuery<UserItem>(
+        client,
+        '/admin/api/v1/users',
+        UserItem.fromJson,
+        limit: _pageSize,
+        offset: (_page - 1) * _pageSize,
+        cancelled: () => !mounted || generation != current,
+        matches: status.isEmpty && key.isEmpty
+            ? null
+            : (e) =>
+                  e.role != 'admin' &&
+                  (status.isEmpty || e.status == status) &&
+                  (key.isEmpty ||
+                      [
+                        e.username,
+                        e.email,
+                        e.phone,
+                        e.qq,
+                        e.id.toString(),
+                      ].any((v) => v.toLowerCase().contains(key))),
+      );
+      if (mounted && current == generation) {
         setState(() {
-          _items = items;
-          _loading = false;
+          _items = result.items.where((e) => e.role != 'admin').toList();
+          _total = result.total;
         });
       }
     } catch (e) {
-      if (mounted) {
-        setState(() => _loading = false);
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('加载失败：$e')));
+      if (mounted && current == generation) {
+        setState(() => error = readFailure(e, '用户加载失败，请检查网络和管理权限。'));
       }
+    } finally {
+      if (mounted && current == generation) setState(() => _loading = false);
     }
   }
 
-  void _refresh() {
+  Future<void> _refresh() async {
+    if (!mounted) return;
     final client = context.read<AppState>().apiClient;
-    if (client != null) _load(client);
+    if (client != null) await _load(client);
   }
 
   void _resetFilters() {
-    _keywordController.clear();
     _statusFilter = '';
+    _keywordController.clear();
     _page = 1;
     _refresh();
   }
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Material(
-      child: Stack(
+  Widget build(BuildContext context) => Records(
+    title: '用户管理',
+    busy: _loading,
+    error: error,
+    page: _page,
+    pageSize: _pageSize,
+    total: _total,
+    refresh: _refresh,
+    onPage: (n) {
+      _page = n;
+      _refresh();
+    },
+    create: FilledButton.icon(
+      icon: const Icon(Icons.add, size: 17),
+      onPressed: _openCreate,
+      label: const Text('新建用户'),
+    ),
+    filters: Filters(
+      controller: _keywordController,
+      hint: '用户名、联系方式或 ID',
+      status: _statusFilter,
+      choices: const {
+        '': '全部',
+        'active': '正常',
+        'pending': '待审核',
+        'blocked': '已禁用',
+      },
+      onStatus: (v) {
+        _statusFilter = v;
+        _page = 1;
+        _refresh();
+      },
+      onSearch: () {
+        _page = 1;
+        _refresh();
+      },
+      reset: _resetFilters,
+    ),
+    empty: '暂无符合条件的用户',
+    children: [for (final user in _items) _tile(user)],
+  );
+  Widget _tile(UserItem item) {
+    final url = userPhoto(_client?.baseUrl ?? '', {
+      'qq': item.qq,
+      'email': item.email,
+      'avatar_url': item.avatarUrl,
+    });
+    final state = item.status == 'active' ? '禁用' : '启用';
+    return RecordCard(
+      leading: AccountPhoto(url: url, radius: 17, name: item.username),
+      title: item.username,
+      status: Tag(item.statusLabel, color: item.statusColor),
+      tap: () => _openDetail(item),
+      content: Column(
         children: [
-          RefreshIndicator(
-            onRefresh: () async => _refresh(),
-            child: ListView(
-              physics: const AlwaysScrollableScrollPhysics(),
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
-              children: [
-                Container(
-                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: const Color(0xFFE5EAF2)),
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '用户管理',
-                              style: theme.textTheme.titleMedium?.copyWith(
-                                fontWeight: FontWeight.w700,
-                                fontSize: 18,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              '下拉即可刷新列表与状态',
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: theme.colorScheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const Icon(Icons.people_alt_outlined, size: 22),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 8),
-                _FilterBar(
-                  keywordController: _keywordController,
-                  status: _statusFilter,
-                  onStatusChanged: (value) => _statusFilter = value,
-                  onSearch: () {
-                    _page = 1;
-                    _refresh();
-                  },
-                  onReset: _resetFilters,
-                  onRefresh: _refresh,
-                ),
-                const SizedBox(height: 8),
-                _UserStatsStrip(items: _items),
-                const SizedBox(height: 8),
-                if (_items.isEmpty && !_loading)
-                  const _EmptyState()
-                else
-                  ..._items.map(
-                    (item) => _UserItem(
-                      item: item,
-                      onDetail: () => _openDetail(item),
-                      onEdit: () => _openEdit(item),
-                      onResetPassword: () => _openReset(item),
-                      onToggle: () => _toggleStatus(item),
-                      onImpersonate: () => _impersonate(item),
-                    ),
-                  ),
-                const SizedBox(height: 8),
-                _PaginationBar(
-                  page: _page,
-                  pageSize: _pageSize,
-                  total: _total,
-                  onPrev: _page > 1
-                      ? () {
-                          _page -= 1;
-                          _refresh();
-                        }
-                      : null,
-                  onNext: _page * _pageSize < _total
-                      ? () {
-                          _page += 1;
-                          _refresh();
-                        }
-                      : null,
-                ),
-              ],
-            ),
-          ),
-          if (_loading)
-            const Positioned(
-              left: 0,
-              right: 0,
-              top: 0,
-              child: LinearProgressIndicator(minHeight: 2),
-            ),
-          Positioned(
-            right: 12,
-            bottom: 16,
-            child: FloatingActionButton.extended(
-              extendedPadding: const EdgeInsets.symmetric(horizontal: 12),
-              onPressed: _loading ? null : _openCreate,
-              icon: const Icon(Icons.person_add, size: 18),
-              label: const Text('新增用户'),
-            ),
-          ),
+          InfoLine('用户 ID', '${item.id}', copy: true),
+          InfoLine('电子邮箱', item.email),
+          InfoLine('手机号码', item.phone),
         ],
       ),
+      actions: [
+        PopupMenuButton<String>(
+          tooltip: '用户操作',
+          onSelected: (v) async {
+            try {
+              switch (v) {
+                case '重置密码':
+                  await _openReset(item);
+                case '以用户身份登录':
+                  if (await confirmAction(
+                        context,
+                        v,
+                        '将以 ${item.username} 的身份打开用户控制台。',
+                      ) &&
+                      mounted) {
+                    await _impersonate(item);
+                  }
+                default:
+                  if (await confirmAction(
+                        context,
+                        '$state账号',
+                        '确认$state ${item.username}（ID ${item.id}）吗？',
+                        destructive: state == '禁用',
+                      ) &&
+                      mounted) {
+                    await _toggleStatus(item);
+                  }
+              }
+            } catch (e) {
+              if (mounted) {
+                ScaffoldMessenger.of(
+                  context,
+                ).showSnackBar(SnackBar(content: Text('操作失败，$e')));
+              }
+            }
+          },
+          itemBuilder: (_) => [
+            for (final label in ['重置密码', '以用户身份登录', state])
+              PopupMenuItem(
+                value: label,
+                child: Text(
+                  label,
+                  style: TextStyle(color: label == '禁用' ? danger : ink),
+                ),
+              ),
+          ],
+          icon: const Icon(Icons.more_horiz),
+        ),
+        TextButton(onPressed: () => _openEdit(item), child: const Text('编辑')),
+        OutlinedButton(
+          onPressed: () => _openDetail(item),
+          child: const Text('用户详情'),
+        ),
+      ],
     );
   }
 
@@ -239,6 +244,7 @@ class _UsersScreenState extends State<UsersScreen> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: const Text('创建用户'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -247,14 +253,17 @@ class _UsersScreenState extends State<UsersScreen> {
               controller: qqController,
               decoration: const InputDecoration(labelText: 'QQ 号'),
             ),
+            const SizedBox(height: 12),
             TextField(
               controller: username,
               decoration: const InputDecoration(labelText: '用户名'),
             ),
+            const SizedBox(height: 12),
             TextField(
               controller: email,
               decoration: const InputDecoration(labelText: '邮箱'),
             ),
+            const SizedBox(height: 12),
             Row(
               children: [
                 Expanded(
@@ -316,18 +325,41 @@ class _UsersScreenState extends State<UsersScreen> {
             'qq': qq,
           },
         );
+        if (!mounted) return;
         final apiUrl = context.read<AppState>().session?.apiUrl ?? '';
         final clip = [
           '账号：$resolvedUsername',
           '密码：$resolvedPassword',
           '登录地址：$apiUrl',
         ].join('\n');
-        await Clipboard.setData(ClipboardData(text: clip));
-        if (mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(const SnackBar(content: Text('已创建用户并复制账号信息')));
+        final copy = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('用户创建成功'),
+            content: Text(
+              '账号：$resolvedUsername\n如需将账号和初始密码发给用户，请选择复制。关闭后将无法再次查看密码。',
+            ),
+            actions: [
+              OutlinedButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('关闭'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('复制账号和密码'),
+              ),
+            ],
+          ),
+        );
+        if (copy == true) {
+          await Clipboard.setData(ClipboardData(text: clip));
+          if (mounted) {
+            ScaffoldMessenger.of(
+              context,
+            ).showSnackBar(const SnackBar(content: Text('已复制账号信息')));
+          }
         }
+        if (!mounted) return;
         _page = 1;
         _refresh();
       } catch (e) {
@@ -349,23 +381,28 @@ class _UsersScreenState extends State<UsersScreen> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: const Text('编辑用户'),
         content: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              const SizedBox(height: 12),
               TextField(
                 controller: username,
                 decoration: const InputDecoration(labelText: '用户名'),
               ),
+              const SizedBox(height: 12),
               TextField(
                 controller: email,
                 decoration: const InputDecoration(labelText: '邮箱'),
               ),
+              const SizedBox(height: 12),
               TextField(
                 controller: qq,
                 decoration: const InputDecoration(labelText: 'QQ'),
               ),
+              const SizedBox(height: 12),
               TextField(
                 controller: avatar,
                 decoration: const InputDecoration(labelText: '头像 URL'),
@@ -417,7 +454,8 @@ class _UsersScreenState extends State<UsersScreen> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('重置密码'),
+        scrollable: true,
+        title: Text('重置密码 · ${item.username}'),
         content: TextField(
           controller: password,
           obscureText: true,
@@ -435,7 +473,13 @@ class _UsersScreenState extends State<UsersScreen> {
         ],
       ),
     );
-    if (ok == true) {
+    if (ok == true && mounted) {
+      if (password.text.trim().isEmpty) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('新密码不能为空')));
+        return;
+      }
       final client = context.read<AppState>().apiClient;
       if (client == null) return;
       await client.postJson(
@@ -472,7 +516,7 @@ class _UsersScreenState extends State<UsersScreen> {
       ).showSnackBar(const SnackBar(content: Text('未获取到用户令牌')));
       return;
     }
-    await Clipboard.setData(ClipboardData(text: token));
+    if (!mounted) return;
     final baseUrl = context.read<AppState>().apiClient?.baseUrl ?? '';
     final url = _buildImpersonateConsoleUri(baseUrl, token);
     final opened = await launchUrl(url, mode: LaunchMode.externalApplication);
@@ -491,510 +535,6 @@ Uri _buildImpersonateConsoleUri(String rawBaseUrl, String token) {
   return Uri.parse(
     '$normalized/console#impersonate_token=${Uri.encodeComponent(token)}',
   );
-}
-
-class _FilterBar extends StatelessWidget {
-  final TextEditingController keywordController;
-  final String status;
-  final ValueChanged<String> onStatusChanged;
-  final VoidCallback onSearch;
-  final VoidCallback onReset;
-  final VoidCallback onRefresh;
-
-  const _FilterBar({
-    required this.keywordController,
-    required this.status,
-    required this.onStatusChanged,
-    required this.onSearch,
-    required this.onReset,
-    required this.onRefresh,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-
-    return Container(
-      decoration: BoxDecoration(
-        color: colorScheme.surface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: colorScheme.outlineVariant.withOpacity(0.5)),
-        boxShadow: [
-          BoxShadow(
-            color: colorScheme.shadow.withOpacity(0.05),
-            blurRadius: 8,
-            offset: const Offset(0, 2),
-          ),
-        ],
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: keywordController,
-                    decoration: const InputDecoration(
-                      hintText: '关键词（ID/用户名/邮箱/手机号）',
-                      prefixIcon: Icon(Icons.search, size: 20),
-                      contentPadding: EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 12,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 4),
-                FilledButton.icon(
-                  style: FilledButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    minimumSize: const Size(0, 38),
-                    textStyle: const TextStyle(fontSize: 13),
-                  ),
-                  onPressed: onSearch,
-                  icon: const Icon(Icons.search_rounded),
-                  label: const Text('搜索'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            SizedBox(
-              height: 40,
-              child: ListView(
-                scrollDirection: Axis.horizontal,
-                children: [
-                  _FilterChip(
-                    label: '全部',
-                    selected: status.isEmpty,
-                    onTap: () => onStatusChanged(''),
-                  ),
-                  const SizedBox(width: 4),
-                  _FilterChip(
-                    label: '正常',
-                    selected: status == 'active',
-                    onTap: () => onStatusChanged('active'),
-                  ),
-                  const SizedBox(width: 4),
-                  _FilterChip(
-                    label: '已禁用',
-                    selected: status == 'blocked',
-                    onTap: () => onStatusChanged('blocked'),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 6),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                      minimumSize: const Size(0, 38),
-                      textStyle: const TextStyle(fontSize: 13),
-                    ),
-                    onPressed: onReset,
-                    icon: const Icon(Icons.restart_alt_rounded),
-                    label: const Text('重置'),
-                  ),
-                ),
-                const SizedBox(width: 4),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                      minimumSize: const Size(0, 38),
-                      textStyle: const TextStyle(fontSize: 13),
-                    ),
-                    onPressed: onRefresh,
-                    icon: const Icon(Icons.refresh_rounded),
-                    label: const Text('刷新'),
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _FilterChip extends StatelessWidget {
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  const _FilterChip({
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final bgColor = selected
-        ? colorScheme.primaryContainer.withOpacity(0.7)
-        : colorScheme.surface;
-    final borderColor = selected
-        ? colorScheme.primary
-        : colorScheme.outlineVariant.withOpacity(0.7);
-    final textColor = selected ? colorScheme.primary : colorScheme.onSurface;
-
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(8),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          decoration: BoxDecoration(
-            color: bgColor,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: borderColor),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (selected) ...[
-                Icon(Icons.check_rounded, size: 12, color: textColor),
-                const SizedBox(width: 4),
-              ],
-              Text(
-                label,
-                style: TextStyle(
-                  color: textColor,
-                  fontWeight: FontWeight.w600,
-                  fontSize: 13,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _UserItem extends StatelessWidget {
-  final UserItem item;
-  final VoidCallback onDetail;
-  final VoidCallback onEdit;
-  final VoidCallback onResetPassword;
-  final VoidCallback onToggle;
-  final VoidCallback onImpersonate;
-
-  const _UserItem({
-    required this.item,
-    required this.onDetail,
-    required this.onEdit,
-    required this.onResetPassword,
-    required this.onToggle,
-    required this.onImpersonate,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-    final statusColor = item.statusColor;
-    final baseUrl = context.read<AppState>().apiClient?.baseUrl ?? '';
-    final avatarUrl = resolveAvatarUrl(
-      baseUrl: baseUrl,
-      qq: item.qq,
-      avatarUrl: item.avatarUrl.isNotEmpty ? item.avatarUrl : null,
-    );
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      decoration: BoxDecoration(
-        color: colorScheme.surface,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: colorScheme.outlineVariant.withOpacity(0.5)),
-        boxShadow: [
-          BoxShadow(
-            color: colorScheme.shadow.withOpacity(0.05),
-            blurRadius: 8,
-            offset: const Offset(0, 2),
-          ),
-        ],
-      ),
-      child: InkWell(
-        onTap: onDetail,
-        borderRadius: BorderRadius.circular(14),
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _Avatar(url: avatarUrl, radius: 18),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                item.username,
-                                style: theme.textTheme.titleSmall?.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 16,
-                                ),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                            _StatusPill(
-                              label: item.statusLabel,
-                              color: statusColor,
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          item.contact,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: colorScheme.onSurfaceVariant,
-                            fontSize: 13,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          'ID ${item.id} · ${item.roleLabel}',
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: colorScheme.onSurfaceVariant,
-                            fontSize: 12,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  PopupMenuButton<String>(
-                    onSelected: (value) {
-                      switch (value) {
-                        case 'detail':
-                          onDetail();
-                          break;
-                        case 'edit':
-                          onEdit();
-                          break;
-                        case 'reset':
-                          onResetPassword();
-                          break;
-                        case 'toggle':
-                          onToggle();
-                          break;
-                        case 'impersonate':
-                          onImpersonate();
-                          break;
-                      }
-                    },
-                    itemBuilder: (context) => const [
-                      PopupMenuItem(value: 'detail', child: Text('详情')),
-                      PopupMenuItem(value: 'edit', child: Text('编辑')),
-                      PopupMenuItem(
-                        value: 'impersonate',
-                        child: Text('以此用户登录'),
-                      ),
-                      PopupMenuItem(value: 'toggle', child: Text('禁用/启用')),
-                      PopupMenuItem(value: 'reset', child: Text('重置密码')),
-                    ],
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  _MiniActionButton(
-                    icon: Icons.visibility_outlined,
-                    label: '详情',
-                    onTap: onDetail,
-                  ),
-                  _MiniActionButton(
-                    icon: Icons.edit_outlined,
-                    label: '编辑',
-                    onTap: onEdit,
-                  ),
-                  _MiniActionButton(
-                    icon: Icons.lock_reset_outlined,
-                    label: '重置密码',
-                    onTap: onResetPassword,
-                  ),
-                  _MiniActionButton(
-                    icon: item.status == 'active'
-                        ? Icons.block_outlined
-                        : Icons.check_circle_outline,
-                    label: item.status == 'active' ? '禁用' : '启用',
-                    onTap: onToggle,
-                  ),
-                  _MiniActionButton(
-                    icon: Icons.login_outlined,
-                    label: '以此登录',
-                    onTap: onImpersonate,
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _StatusPill extends StatelessWidget {
-  final String label;
-  final Color color;
-
-  const _StatusPill({required this.label, required this.color});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withOpacity(0.12),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(
-          color: color,
-          fontWeight: FontWeight.w600,
-          fontSize: 12,
-        ),
-      ),
-    );
-  }
-}
-
-class _UserStatsStrip extends StatelessWidget {
-  final List<UserItem> items;
-
-  const _UserStatsStrip({required this.items});
-
-  @override
-  Widget build(BuildContext context) {
-    int countBy(String status) => items.where((e) => e.status == status).length;
-    final all = items.length;
-    final active = countBy('active');
-    final blocked = countBy('blocked');
-    final pending = countBy('pending');
-    final cards = [
-      ('当前页', '$all', const Color(0xFF1E88E5), Icons.groups_2_outlined),
-      ('正常', '$active', const Color(0xFF00A68C), Icons.check_circle_outline),
-      ('待审核', '$pending', const Color(0xFFEF6C00), Icons.pending_outlined),
-      ('禁用', '$blocked', const Color(0xFFD32F2F), Icons.block_outlined),
-    ];
-    return SizedBox(
-      height: 82,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        itemCount: cards.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 8),
-        itemBuilder: (context, i) {
-          final c = cards[i];
-          return Container(
-            width: 116,
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: const Color(0xFFE2E8F0)),
-              boxShadow: [
-                BoxShadow(
-                  color: c.$3.withOpacity(0.08),
-                  blurRadius: 10,
-                  offset: const Offset(0, 4),
-                ),
-              ],
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Icon(c.$4, size: 16, color: c.$3),
-                const SizedBox(height: 6),
-                Text(
-                  c.$2,
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w800,
-                    color: c.$3,
-                  ),
-                ),
-                Text(
-                  c.$1,
-                  style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
-                ),
-              ],
-            ),
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _MiniActionButton extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final VoidCallback onTap;
-
-  const _MiniActionButton({
-    required this.icon,
-    required this.label,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    return Material(
-      color: colorScheme.surfaceContainerHighest.withOpacity(0.35),
-      borderRadius: BorderRadius.circular(8),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(8),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, size: 14, color: colorScheme.primary),
-              const SizedBox(width: 4),
-              Text(
-                label,
-                style: TextStyle(
-                  color: colorScheme.primary,
-                  fontWeight: FontWeight.w600,
-                  fontSize: 12,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
 }
 
 class UserItem {
@@ -1026,7 +566,7 @@ class UserItem {
       phone: json['phone'] as String? ?? '',
       role: json['role'] as String? ?? '',
       status: json['status'] as String? ?? '',
-      qq: json['qq'] as String? ?? '',
+      qq: json['qq']?.toString() ?? '',
       avatarUrl: json['avatar_url'] as String? ?? '',
     );
   }
@@ -1058,139 +598,21 @@ class UserItem {
   Color get statusColor {
     switch (status) {
       case 'active':
-        return const Color(0xFF00A68C);
+        return const Color(0xFF00875A);
       case 'pending':
-        return const Color(0xFFEF6C00);
+        return const Color(0xFFB95400);
       case 'blocked':
-        return const Color(0xFFD32F2F);
+        return const Color(0xFFC13430);
       default:
         return Colors.black54;
     }
   }
 }
 
-class _Avatar extends StatelessWidget {
-  final String url;
-  final double radius;
-
-  const _Avatar({required this.url, required this.radius});
-
-  @override
-  Widget build(BuildContext context) {
-    final size = radius * 2;
-    if (url.isEmpty) {
-      return CircleAvatar(radius: radius, child: const Icon(Icons.person));
-    }
-    final session = context.read<AppState>().session;
-    final headers = avatarHeaders(
-      token: session?.token,
-      apiKey: session?.apiKey,
-    );
-    return CircleAvatar(
-      radius: radius,
-      backgroundColor: Theme.of(context).colorScheme.surface,
-      child: ClipOval(
-        child: Image.network(
-          url,
-          width: size,
-          height: size,
-          fit: BoxFit.cover,
-          headers: headers.isEmpty ? null : headers,
-          errorBuilder: (context, error, stack) {
-            return SizedBox(
-              width: size,
-              height: size,
-              child: const Icon(Icons.person),
-            );
-          },
-        ),
-      ),
-    );
-  }
-}
-
 String _randomPassword() {
   const chars = 'ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
-  final now = DateTime.now().millisecondsSinceEpoch;
-  final sb = StringBuffer();
-  for (var i = 0; i < 10; i++) {
-    final idx = (now + i * 37) % chars.length;
-    sb.write(chars[idx]);
-  }
-  return sb.toString();
-}
-
-class _PaginationBar extends StatelessWidget {
-  final int page;
-  final int pageSize;
-  final int total;
-  final VoidCallback? onPrev;
-  final VoidCallback? onNext;
-
-  const _PaginationBar({
-    required this.page,
-    required this.pageSize,
-    required this.total,
-    this.onPrev,
-    this.onNext,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final totalPages = (total / pageSize).ceil();
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(2, 4, 2, 6),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Text(
-            '第 $page / $totalPages 页 · 共 $total 条',
-            style: Theme.of(
-              context,
-            ).textTheme.bodySmall?.copyWith(fontSize: 13),
-          ),
-          Row(
-            children: [
-              OutlinedButton(
-                onPressed: onPrev,
-                style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(0, 38),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 8,
-                  ),
-                ),
-                child: const Text('上一页', style: TextStyle(fontSize: 13)),
-              ),
-              const SizedBox(width: 6),
-              OutlinedButton(
-                onPressed: onNext,
-                style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(0, 38),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 8,
-                  ),
-                ),
-                child: const Text('下一页', style: TextStyle(fontSize: 13)),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _EmptyState extends StatelessWidget {
-  const _EmptyState();
-
-  @override
-  Widget build(BuildContext context) {
-    return const Center(
-      child: Padding(padding: EdgeInsets.all(16), child: Text('暂无用户')),
-    );
-  }
+  final random = math.Random.secure();
+  return List.generate(16, (_) => chars[random.nextInt(chars.length)]).join();
 }
 
 int _asInt(dynamic value) {

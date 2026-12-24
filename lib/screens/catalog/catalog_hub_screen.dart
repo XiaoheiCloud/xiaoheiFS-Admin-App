@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 
 import '../../app_state.dart';
 import '../../services/api_client.dart';
+import 'catalog_sync_sheet.dart';
 
 class CatalogHubScreen extends StatefulWidget {
   const CatalogHubScreen({super.key});
@@ -130,9 +131,6 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
       'automation_plugin_id': _str(
         m['automation_plugin_id'] ?? m['AutomationPluginID'],
       ),
-      'automation_instance_id': _str(
-        m['automation_instance_id'] ?? m['AutomationInstanceID'],
-      ),
     };
   }
 
@@ -193,6 +191,7 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
       'cpu_model': _str(m['cpu_model'] ?? m['CPUModel']),
       'port_num': _double(m['port_num'] ?? m['PortNum']),
       'monthly_price': _double(m['monthly_price'] ?? m['Monthly']),
+      'price_sync': _str(m['price_sync'] ?? m['PriceSync']),
       'active': _bool(m['active'] ?? m['Active']),
       'visible': _bool(m['visible'] ?? m['Visible']),
       'capacity_remaining': _double(
@@ -266,6 +265,12 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
     return lineId.toString();
   }
 
+  String _packageSpecs(Map<String, dynamic> item) {
+    String unit(String key) =>
+        _double(item[key]).toString().replaceFirst(RegExp(r'\.0$'), '');
+    return "${unit('cores')}C / ${unit('memory_gb')}G / ${unit('disk_gb')}G / ${unit('bandwidth_mbps')}M";
+  }
+
   String _formatCapacity(dynamic value) {
     final num = _double(value);
     if (num.isNaN) return '-';
@@ -308,10 +313,13 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
           .map(_mapGoodsType)
           .where((item) => item['id'] != null)
           .toList();
+      if (!mounted) return;
       setState(() {
         _goodsTypes = items;
-        if (_goodsTypeId == null && items.isNotEmpty) {
-          _goodsTypeId = items.first['id'] as int;
+        if (!items.any((item) => item['id'] == _goodsTypeId)) {
+          _goodsTypeId = _int(items.firstOrNull?['id']);
+          _packageLineId = _imageLineId = null;
+          _clearSelection();
         }
       });
       await _loadAll();
@@ -343,6 +351,7 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
         _client!.getJson('/admin/api/v1/billing-cycles'),
       ]);
 
+      if (!mounted) return;
       final regions = (results[0]['items'] as List<dynamic>? ?? [])
           .map(_mapRegion)
           .toList();
@@ -362,6 +371,9 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
       setState(() {
         _regions = regions;
         _lines = lines;
+        final ids = lines.map((item) => item['id']).toSet();
+        if (!ids.contains(_imageLineId)) _imageLineId = null;
+        if (!ids.contains(_packageLineId)) _packageLineId = null;
         _packages = packages;
         _systemImages = images;
         _billingCycles = cycles;
@@ -402,33 +414,30 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
     return result ?? false;
   }
 
-  Future<void> _syncCurrentGoodsType() async {
-    if (_client == null || _goodsTypeId == null) return;
-    try {
-      await _client!.postJson(
-        '/admin/api/v1/goods-types/${_goodsTypeId!}/sync-automation',
-        query: {'mode': 'merge'},
-      );
-      _showMessage('已同步当前类型');
+  Future<void> _reviewSync(int? id, {int lineId = 0}) async {
+    final client = _client;
+    if (client == null || id == null || _loading) return;
+    final message = await showCatalogSync(
+      context,
+      client: client,
+      id: id,
+      name: _goodsTypeNameById(id),
+      lineId: lineId,
+    );
+    if (!mounted || message == null) return;
+    _showMessage(message);
+    if (id == _goodsTypeId) {
+      _clearSelection();
       await _loadAll();
-    } catch (e) {
-      _showError(e);
     }
   }
 
-  Future<void> _syncGoodsType(Map<String, dynamic> record) async {
-    final id = record['id'];
-    if (_client == null || id == null) return;
-    try {
-      await _client!.postJson(
-        '/admin/api/v1/goods-types/$id/sync-automation',
-        query: {'mode': 'merge'},
-      );
-      _showMessage('已同步');
-      await _loadAll();
-    } catch (e) {
-      _showError(e);
-    }
+  void _clearSelection() {
+    _selectedRegionIds.clear();
+    _selectedLineIds.clear();
+    _selectedPackageIds.clear();
+    _selectedImageIds.clear();
+    _selectedCycleIds.clear();
   }
 
   Future<void> _deleteGoodsType(Map<String, dynamic> record) async {
@@ -599,23 +608,14 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
     }
   }
 
-  Future<void> _syncImages() async {
-    if (_client == null || _imageLineId == null) return;
-    final cloudLineId = _resolveCloudLineId(_imageLineId!);
-    if (cloudLineId == null || cloudLineId.isEmpty) {
-      _showMessage('无法解析线路 ID');
+  void _syncImages() {
+    final line = _lines.where((item) => item['id'] == _imageLineId).firstOrNull;
+    final cloudId = _int(line?['line_id']);
+    if (cloudId == null || cloudId <= 0) {
+      _showMessage('请先选择已绑定上游的线路');
       return;
     }
-    try {
-      await _client!.postJson(
-        '/admin/api/v1/system-images/sync',
-        query: {'line_id': cloudLineId},
-      );
-      _showMessage('已触发同步');
-      await _loadAll();
-    } catch (e) {
-      _showError(e);
-    }
+    _reviewSync(_goodsTypeId, lineId: cloudId);
   }
 
   List<Map<String, dynamic>> get _filteredPackages {
@@ -656,7 +656,7 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       decoration: BoxDecoration(
         color: color.withOpacity(0.15),
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(3),
       ),
       child: Text(
         text,
@@ -686,7 +686,7 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           SizedBox(
-            width: 96,
+            width: 76,
             child: Text(label, style: const TextStyle(color: Colors.black54)),
           ),
           Expanded(child: Text(value.isEmpty ? '-' : value)),
@@ -755,21 +755,52 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
     var loading = false;
     var error = '';
     var revision = 0;
+    var requiredFields = <String>{};
+    String? originalAddress;
+    String problem = '';
+    bool secret(String key) =>
+        fields[key]?['format'] == 'password' ||
+        fields[key]?['x-secret'] == true ||
+        key == 'api_key';
+    String label(String key) =>
+        const {
+          'base_url': '上游地址',
+          'timeout_sec': '超时时间（秒）',
+          'retry': '重试次数',
+          'dry_run': '模拟运行',
+        }[key] ??
+        fields[key]?['title'] ??
+        key;
+
     Future<void> loadConfig() async {
       final request = ++revision;
       config.clear();
+      problem = '';
+      requiredFields.clear();
+      originalAddress = null;
       fields = {};
       error = '';
       if (plugin.isEmpty) return;
       try {
         final data = await client.getJson(
-          '/admin/api/v1/plugins/automation/$plugin/config/schema',
+          '/admin/api/v1/plugins/automation/${Uri.encodeComponent(plugin)}/config/schema',
         );
         if (revision != request) return;
         final schema = jsonDecode(data['json_schema']);
-        fields = Map<String, dynamic>.from(schema['properties']);
+        if (schema['type'] != 'object') throw const FormatException();
+        fields = Map<String, dynamic>.from(schema['properties'] ?? {});
+        requiredFields = (schema['required'] as List? ?? [])
+            .cast<String>()
+            .toSet();
+        if (plugin == 'xiaohei_proxy') {
+          fields.putIfAbsent(
+            'goods_type_id',
+            () => {'type': 'integer', 'title': '上游商品类型 ID', 'minimum': 1},
+          );
+          requiredFields.add('goods_type_id');
+        }
         for (final field in fields.entries) {
-          if (field.value['default'] != null) {
+          if (!secret(field.key) && field.value['default'] != null) {
             config[field.key] = field.value['default'];
           }
         }
@@ -780,6 +811,10 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
           if (revision != request) return;
           if (saved['plugin_id'] != plugin) throw Exception('商品类型已变更，请刷新');
           config.addAll(jsonDecode(saved['config_json']));
+          originalAddress = _str(config['base_url']);
+          for (final key in fields.keys.where(secret)) {
+            config.remove(key);
+          }
           config.remove('refund_confirmation');
         }
       } catch (e) {
@@ -790,7 +825,10 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
     try {
       final installed = await client.getJson('/admin/api/v1/plugins');
       for (final row in installed['items'] as List) {
-        if (row['category'] == 'automation') plugins.add(row['plugin_id']);
+        if (row['category'] == 'automation' &&
+            _str(row['plugin_id']).isNotEmpty) {
+          plugins.add(row['plugin_id']);
+        }
       }
       if (original.isNotEmpty) plugins.add(original);
       await loadConfig();
@@ -798,7 +836,7 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
       _showError(e);
       return;
     }
-    if (!mounted) return;
+    if (!mounted || !identical(client, _client)) return;
     bool active = record?['active'] ?? true;
     bool saving = false;
 
@@ -806,7 +844,11 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, setState) => AlertDialog(
-          title: const Text('商品类型'),
+          insetPadding: const EdgeInsets.symmetric(
+            horizontal: 16,
+            vertical: 20,
+          ),
+          title: Text(record == null ? '新增商品类型' : '编辑商品类型'),
           content: SizedBox(
             width: 520,
             child: SingleChildScrollView(
@@ -830,6 +872,7 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                   ),
                   const SizedBox(height: 12),
                   DropdownButtonFormField<String>(
+                    isExpanded: true,
                     initialValue: plugin.isEmpty ? null : plugin,
                     decoration: const InputDecoration(labelText: '自动化插件'),
                     items: [
@@ -849,43 +892,73 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                             }
                           },
                   ),
+                  if (plugins.isEmpty) const Text('请先在插件中心安装自动化插件。'),
                   if (loading) const LinearProgressIndicator(),
                   if (error.isNotEmpty) Text(error),
                   if (!loading && error.isEmpty && plugin.isNotEmpty) ...[
-                    const Text('仅用于当前商品类型。密钥留空保留原值，更换地址需重新填写。'),
+                    const SizedBox(height: 12),
+                    Text(
+                      record == null || plugin != original
+                          ? '此连接只用于当前商品类型。'
+                          : '此连接只用于当前商品类型。地址不变时，密钥留空即可保留。',
+                      style: const TextStyle(
+                        fontSize: 13,
+                        color: Color(0xff53637a),
+                      ),
+                    ),
+
                     for (final field in fields.entries)
-                      if (field.value['type'] == 'boolean')
+                      if (field.value['x-confirm-for'] != null &&
+                          config[field.value['x-confirm-for']] != true)
+                        const SizedBox.shrink()
+                      else if (field.value['type'] == 'boolean')
                         SwitchListTile(
-                          title: Text(field.value['title'] ?? field.key),
+                          title: Text(label(field.key)),
                           value: config[field.key] == true,
-                          onChanged: (v) =>
-                              setState(() => config[field.key] = v),
+                          onChanged: (v) => setState(() {
+                            config[field.key] = v;
+                            if (!v) config.remove('refund_confirmation');
+                          }),
                         )
                       else
-                        TextFormField(
-                          key: ValueKey('$revision-${field.key}'),
-                          initialValue:
-                              config[field.key] is Map ||
-                                  config[field.key] is List
-                              ? jsonEncode(config[field.key])
-                              : _str(config[field.key]),
-                          obscureText:
-                              field.value['format'] == 'password' ||
-                              field.value['x-secret'] == true,
-                          decoration: InputDecoration(
-                            labelText: field.value['title'] ?? field.key,
-                            helperText:
-                                field.value['x-confirm-text'] ??
-                                field.value['description'],
-                            helperMaxLines: 5,
+                        Padding(
+                          padding: const EdgeInsets.only(top: 14),
+                          child: TextFormField(
+                            key: ValueKey('$revision-${field.key}'),
+                            initialValue:
+                                config[field.key] is Map ||
+                                    config[field.key] is List
+                                ? jsonEncode(config[field.key])
+                                : _str(config[field.key]),
+                            obscureText: secret(field.key),
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            enableIMEPersonalizedLearning: !secret(field.key),
+                            keyboardType:
+                                const [
+                                  'number',
+                                  'integer',
+                                ].contains(field.value['type'])
+                                ? const TextInputType.numberWithOptions(
+                                    decimal: true,
+                                    signed: true,
+                                  )
+                                : null,
+                            decoration: InputDecoration(
+                              labelText: label(field.key),
+                              helperText:
+                                  field.value['x-confirm-text'] ??
+                                  field.value['description'],
+                              helperMaxLines: 5,
+                            ),
+                            onChanged: (v) {
+                              if (v.isEmpty) {
+                                config.remove(field.key);
+                              } else {
+                                config[field.key] = v;
+                              }
+                            },
                           ),
-                          onChanged: (v) {
-                            if (v.isEmpty) {
-                              config.remove(field.key);
-                            } else {
-                              config[field.key] = v;
-                            }
-                          },
                         ),
                   ],
                   const SizedBox(height: 8),
@@ -895,6 +968,8 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                     title: const Text('启用'),
                     onChanged: (val) => setState(() => active = val),
                   ),
+                  if (problem.isNotEmpty)
+                    Text(problem, style: const TextStyle(color: Colors.red)),
                 ],
               ),
             ),
@@ -908,7 +983,38 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
               onPressed: saving || loading || error.isNotEmpty || plugin.isEmpty
                   ? null
                   : () async {
-                      if (_client == null) return;
+                      if (!identical(_client, client) ||
+                          !identical(
+                            context.read<AppState>().apiClient,
+                            client,
+                          )) {
+                        return;
+                      }
+                      if (nameCtrl.text.trim().isEmpty) {
+                        setState(() => problem = '请填写商品类型名称');
+                        return;
+                      }
+                      for (final key in requiredFields) {
+                        if (secret(key) &&
+                            originalAddress != null &&
+                            originalAddress == _str(config['base_url'])) {
+                          continue;
+                        }
+                        if (_str(config[key]).trim().isEmpty) {
+                          setState(() => problem = '请填写${label(key)}');
+                          return;
+                        }
+                      }
+                      for (final field in fields.entries) {
+                        final trigger = field.value['x-confirm-for'];
+                        if (trigger != null &&
+                            config[trigger] == true &&
+                            config[field.key] !=
+                                field.value['x-confirm-text']) {
+                          setState(() => problem = '请逐字填写风险确认声明');
+                          return;
+                        }
+                      }
                       setState(() => saving = true);
                       try {
                         final input = Map<String, dynamic>.from(config);
@@ -948,8 +1054,14 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                         if (context.mounted) Navigator.pop(context);
                         _showMessage('已保存');
                         await _loadGoodsTypes();
-                      } catch (e) {
-                        _showError(e);
+                      } on FormatException {
+                        if (context.mounted) {
+                          setState(() => problem = '请检查数字和结构化参数的格式。');
+                        }
+                      } catch (_) {
+                        if (context.mounted) {
+                          setState(() => problem = '保存失败，请检查连接参数、密钥和主控版本。');
+                        }
                       } finally {
                         if (context.mounted) setState(() => saving = false);
                       }
@@ -987,7 +1099,10 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                         .map(
                           (item) => DropdownMenuItem<int>(
                             value: item['id'] as int,
-                            child: Text(item['name']?.toString() ?? '-'),
+                            child: Text(
+                              item['name']?.toString() ?? '-',
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                         )
                         .toList(),
@@ -1143,7 +1258,10 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                         .map(
                           (item) => DropdownMenuItem<int>(
                             value: item['id'] as int,
-                            child: Text(item['name']?.toString() ?? '-'),
+                            child: Text(
+                              item['name']?.toString() ?? '-',
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                         )
                         .toList(),
@@ -1368,7 +1486,10 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                         .map(
                           (item) => DropdownMenuItem<int>(
                             value: item['id'] as int,
-                            child: Text(item['name']?.toString() ?? '-'),
+                            child: Text(
+                              item['name']?.toString() ?? '-',
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                         )
                         .toList(),
@@ -1905,7 +2026,10 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                         .map(
                           (item) => DropdownMenuItem<int?>(
                             value: item['id'] as int,
-                            child: Text(item['name']?.toString() ?? '-'),
+                            child: Text(
+                              item['name']?.toString() ?? '-',
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                         )
                         .toList(),
@@ -2023,14 +2147,54 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
     );
 
     if (compact) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (leading != null) leading,
-          titleWidget,
-          const SizedBox(height: 12),
-          _actionRow(actions),
-        ],
+      final theme = Theme.of(context);
+      const padding = WidgetStatePropertyAll(
+        EdgeInsets.symmetric(horizontal: 6, vertical: 9),
+      );
+      return Theme(
+        data: theme.copyWith(
+          outlinedButtonTheme: OutlinedButtonThemeData(
+            style: theme.outlinedButtonTheme.style?.copyWith(padding: padding),
+          ),
+          filledButtonTheme: FilledButtonThemeData(
+            style: theme.filledButtonTheme.style?.copyWith(padding: padding),
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (leading != null) ...[leading, const SizedBox(height: 10)],
+            if (actions.length == 1)
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(title, style: theme.textTheme.titleMedium),
+                  ),
+                  actions.first,
+                ],
+              )
+            else
+              LayoutBuilder(
+                builder: (context, box) {
+                  final width =
+                      (box.maxWidth - 8 * (actions.length - 1)) /
+                      actions.length;
+                  if (width <
+                      MediaQuery.textScalerOf(context).scale(14) * 4 + 18) {
+                    return _actionRow(actions);
+                  }
+                  return Row(
+                    children: [
+                      for (final action in actions) ...[
+                        if (action != actions.first) const SizedBox(width: 8),
+                        Expanded(child: action),
+                      ],
+                    ],
+                  );
+                },
+              ),
+          ],
+        ),
       );
     }
 
@@ -2092,7 +2256,9 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                       child: const Text('编辑'),
                     ),
                     OutlinedButton(
-                      onPressed: () => _syncGoodsType(item),
+                      onPressed: _loading
+                          ? null
+                          : () => _reviewSync(_int(item['id'])),
                       child: const Text('同步'),
                     ),
                     OutlinedButton(
@@ -2155,7 +2321,9 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                           child: const Text('编辑'),
                         ),
                         TextButton(
-                          onPressed: () => _syncGoodsType(item),
+                          onPressed: _loading
+                              ? null
+                              : () => _reviewSync(_int(item['id'])),
                           child: const Text('同步'),
                         ),
                         TextButton(
@@ -2510,6 +2678,9 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
   Widget _buildPackagesTab(BuildContext context) {
     final compact = _isCompact(context);
     final filterDropdown = DropdownButtonFormField<int?>(
+      isExpanded: true,
+      key: ValueKey((_goodsTypeId, _packageLineId)),
+      hint: const Text('全部线路'),
       value: _packageLineId,
       decoration: const InputDecoration(labelText: '筛选线路'),
       items: [
@@ -2517,11 +2688,17 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
         ..._lines.map(
           (item) => DropdownMenuItem<int?>(
             value: item['id'] as int,
-            child: Text(item['name']?.toString() ?? '-'),
+            child: Text(
+              item['name']?.toString() ?? '-',
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
         ),
       ],
-      onChanged: (val) => setState(() => _packageLineId = val),
+      onChanged: (val) => setState(() {
+        _selectedPackageIds.clear();
+        _packageLineId = val;
+      }),
     );
 
     final actions = [
@@ -2580,11 +2757,18 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                     ],
                   ),
                   _kvRow('线路', _lineNameById(_int(item['plan_group_id']))),
+                  _kvRow('规格', _packageSpecs(item)),
                   _kvRow(
-                    '规格',
-                    '${_str(item['cores'])}C / ${_str(item['memory_gb'])}G / ${_str(item['disk_gb'])}G / ${_str(item['bandwidth_mbps'])}M',
+                    '月费',
+                    '¥${_double(item['monthly_price']).toStringAsFixed(2)}',
                   ),
-                  _kvRow('月费', _str(item['monthly_price'])),
+                  if (item['price_sync'] != '')
+                    _kvRow('定价方式', switch (item['price_sync']) {
+                      'manual' => '手动定价',
+                      'follow' => '跟随上游',
+                      'floor' => '只涨不降',
+                      _ => '继承设置',
+                    }),
                   _kvRow('可见性', _bool(item['visible']) ? '可见' : '隐藏'),
                   _kvRow('余量', _formatCapacity(item['capacity_remaining'])),
                   const SizedBox(height: 8),
@@ -2711,6 +2895,8 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
   Widget _buildImagesTab(BuildContext context) {
     final compact = _isCompact(context);
     final lineDropdown = DropdownButtonFormField<int?>(
+      isExpanded: true,
+      key: ValueKey((_goodsTypeId, _imageLineId)),
       value: _imageLineId,
       decoration: const InputDecoration(labelText: '选择同步线路'),
       items: _lines
@@ -2719,6 +2905,7 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
               value: item['id'] as int,
               child: Text(
                 '${item['name'] ?? '-'} (${item['line_id'] ?? item['id']})',
+                overflow: TextOverflow.ellipsis,
               ),
             ),
           )
@@ -2732,7 +2919,10 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
         style: OutlinedButton.styleFrom(foregroundColor: Colors.red),
         child: const Text('批量删除'),
       ),
-      OutlinedButton(onPressed: _syncImages, child: const Text('同步镜像')),
+      OutlinedButton(
+        onPressed: _loading || _imageLineId == null ? null : _syncImages,
+        child: const Text('同步镜像'),
+      ),
       FilledButton(
         onPressed: () => _openImageEditor(),
         child: const Text('新增镜像'),
@@ -3062,25 +3252,43 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
   Widget build(BuildContext context) {
     final compact = _isCompact(context);
     final goodsTypeDropdown = DropdownButtonFormField<int>(
+      key: ValueKey(_goodsTypeId),
+      isExpanded: true,
       value: _goodsTypeId,
       decoration: const InputDecoration(labelText: '商品类型'),
       items: _goodsTypes
           .map(
             (item) => DropdownMenuItem<int>(
               value: item['id'] as int,
-              child: Text(item['name']?.toString() ?? '-'),
+              child: Text(
+                item['name']?.toString() ?? '-',
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
           )
           .toList(),
-      onChanged: (val) async {
-        setState(() => _goodsTypeId = val);
-        await _loadAll();
-      },
+      onChanged: _loading
+          ? null
+          : (val) async {
+              if (val == null || val == _goodsTypeId) return;
+              setState(() {
+                _goodsTypeId = val;
+                _packageLineId = _imageLineId = null;
+                _clearSelection();
+                _regions = [];
+                _lines = [];
+                _packages = [];
+              });
+              await _loadAll();
+            },
     );
 
-    final syncButton = FilledButton(
-      onPressed: _goodsTypeId == null ? null : _syncCurrentGoodsType,
-      child: const Text('同步当前类型'),
+    final syncButton = FilledButton.icon(
+      onPressed: _loading || _goodsTypeId == null
+          ? null
+          : () => _reviewSync(_goodsTypeId),
+      icon: const Icon(Icons.sync, size: 18),
+      label: Text(compact ? '同步' : '同步当前类型'),
     );
 
     return Scaffold(
@@ -3091,17 +3299,11 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
               child: compact
-                  ? Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+                  ? Row(
                       children: [
-                        Text(
-                          '地区、线路、套餐与计费策略维护',
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                        const SizedBox(height: 12),
-                        goodsTypeDropdown,
-                        const SizedBox(height: 12),
-                        syncButton,
+                        Expanded(child: goodsTypeDropdown),
+                        const SizedBox(width: 10),
+                        SizedBox(height: 46, child: syncButton),
                       ],
                     )
                   : Row(
@@ -3139,6 +3341,8 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
             TabBar(
               controller: _tabController,
               isScrollable: true,
+              tabAlignment: TabAlignment.start,
+              labelPadding: EdgeInsets.symmetric(horizontal: compact ? 12 : 18),
               tabs: const [
                 Tab(text: '商品类型'),
                 Tab(text: '地区'),

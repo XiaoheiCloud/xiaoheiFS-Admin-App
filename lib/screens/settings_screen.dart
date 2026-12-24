@@ -1,3 +1,7 @@
+import 'package:app_updater/app_updater.dart';
+import 'market/market.dart';
+import 'cms/content.dart';
+import '../widgets/console.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -6,79 +10,116 @@ import '../services/avatar.dart';
 import 'api_keys_screen.dart';
 import 'audit_logs_screen.dart';
 import 'catalog/catalog_hub_screen.dart';
-import 'catalog/simple_crud_screen.dart';
-import 'login_screen.dart';
+
 import 'settings_kv_screen.dart';
 import 'settings_extra_screens.dart';
 
-class SettingsScreen extends StatelessWidget {
+class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
+  @override
+  State<SettingsScreen> createState() => _SettingsState();
+}
 
+class _SettingsState extends State<SettingsScreen> {
+  String query = '';
   @override
   Widget build(BuildContext context) {
     final groups = _buildGroups();
+    final state = context.watch<AppState>();
+    final matches = [
+      for (final g in groups)
+        for (final i in g.items)
+          if (('${g.title} ${i.title} ${i.subtitle}').toLowerCase().contains(
+            query,
+          ))
+            i,
+    ];
     return Scaffold(
-      appBar: AppBar(title: const Text('设置')),
-      body: Consumer<AppState>(
-        builder: (context, state, _) {
-          return ListView(
-            padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
-            children: [
-              _ProfileCard(username: state.session?.username ?? '管理员'),
-              const SizedBox(height: 10),
-              Container(
-                margin: const EdgeInsets.only(bottom: 8),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: const Color(0xFFE5EAF2)),
-                ),
-                child: ListTile(
-                  leading: const Icon(Icons.person_outline, color: Color(0xFF1E88E5)),
-                  title: const Text('个人资料设置'),
-                  subtitle: const Text('管理员资料与密码安全'),
-                  trailing: const Icon(Icons.chevron_right_rounded),
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => const AdminProfileSettingsScreen(),
+      appBar: AppBar(title: const Text('管理设置')),
+      body: ListView(
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        padding: const EdgeInsets.all(12),
+        children: [
+          _ProfileCard(username: state.session?.username ?? '管理员'),
+          const SizedBox(height: 12),
+          TextField(
+            decoration: const InputDecoration(
+              hintText: '搜索设置项',
+              prefixIcon: Icon(Icons.search),
+            ),
+            onChanged: (v) => setState(() => query = v.trim().toLowerCase()),
+          ),
+          const SizedBox(height: 12),
+          Material(
+            color: Colors.white,
+            child: Column(
+              children: [
+                if ('个人资料设置 密码 安全'.contains(query))
+                  ListTile(
+                    leading: const Icon(Icons.person_outline, color: blue),
+                    title: const Text('个人资料设置'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => const AdminProfileSettingsScreen(),
+                      ),
                     ),
                   ),
-                ),
-              ),
-              ...groups.map((g) => _GroupTile(group: g)),
-              const SizedBox(height: 10),
-              Card(
-                color: const Color(0xFFFFF4F4),
-                child: ListTile(
-                  leading: const Icon(Icons.logout, color: Color(0xFFD32F2F)),
-                  title: const Text('退出登录'),
-                  subtitle: const Text('退出后自动返回登录页'),
-                  onTap: () async {
-                    final ok = await showDialog<bool>(
-                      context: context,
-                      builder: (context) => AlertDialog(
-                        title: const Text('确认退出'),
-                        content: const Text('确定退出当前账号并返回登录页吗？'),
-                        actions: [
-                          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
-                          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('确认')),
-                        ],
+                if ('关于与更新 检查更新 版本'.contains(query)) const UpdateTile(),
+                if (query.isEmpty)
+                  for (final g in groups) ...[
+                    const Divider(height: 1, indent: 16),
+                    ListTile(
+                      leading: Icon(g.icon, color: blue),
+                      title: Text(g.title),
+                      subtitle: Text(
+                        g.items.map((item) => item.title).join('、'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: caption,
                       ),
-                    );
-                    if (ok != true) return;
-                    await state.logout();
-                    if (!context.mounted) return;
-                    Navigator.of(context).pushAndRemoveUntil(
-                      MaterialPageRoute(builder: (_) => const LoginScreen()),
-                      (_) => false,
-                    );
-                  },
-                ),
-              ),
-            ],
-          );
-        },
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => _SettingsGroupScreen(group: g),
+                        ),
+                      ),
+                    ),
+                  ]
+                else if (matches.isEmpty && !'个人资料设置 密码 安全'.contains(query))
+                  const Padding(
+                    padding: EdgeInsets.all(28),
+                    child: Text('未找到设置项', style: secondary),
+                  )
+                else
+                  for (final item in matches) _SettingTile(item),
+              ],
+            ),
+          ),
+          if (query.isEmpty) ...[
+            const SizedBox(height: 16),
+            OutlinedButton(
+              style: OutlinedButton.styleFrom(foregroundColor: danger),
+              onPressed: () async {
+                if (!await confirmAction(
+                  context,
+                  '退出登录',
+                  '确认退出当前账号并返回登录页吗？',
+                  destructive: true,
+                )) {
+                  return;
+                }
+                await state.logout();
+                if (context.mounted) {
+                  Navigator.of(context).popUntil((route) => route.isFirst);
+                }
+              },
+              child: const Text('退出登录'),
+            ),
+          ],
+        ],
       ),
     );
   }
@@ -180,7 +221,7 @@ class SettingsScreen extends StatelessWidget {
             builder: (_) => const AuditLogsScreen(),
           ),
           _SettingsItem(
-            title: 'API Keys 管理',
+            title: 'API 密钥管理',
             subtitle: '创建与停用 API Key',
             icon: Icons.vpn_key_outlined,
             builder: (_) => const ApiKeysScreen(),
@@ -191,82 +232,19 @@ class SettingsScreen extends StatelessWidget {
         title: '内容运营',
         icon: Icons.campaign_outlined,
         items: [
-          _SettingsItem(
-            title: '内容分类',
-            subtitle: 'CMS 分类管理',
-            icon: Icons.category_outlined,
-            builder: (_) => SimpleCrudScreen(
-              title: '内容分类',
-              listPath: '/admin/api/v1/cms/categories',
-              createPath: '/admin/api/v1/cms/categories',
-              updatePath: (item) => '/admin/api/v1/cms/categories/${item['id']}',
-              deletePath: (item) => '/admin/api/v1/cms/categories/${item['id']}',
-              fields: const [
-                FieldDef(keyName: 'name', label: '名称', type: FieldType.text),
-                FieldDef(keyName: 'slug', label: '标识', type: FieldType.text),
-                FieldDef(keyName: 'sort_order', label: '排序', type: FieldType.number, numberIsInt: true),
-                FieldDef(keyName: 'enabled', label: '启用', type: FieldType.boolValue),
-              ],
-              titleBuilder: (item) => (item['name'] ?? '').toString(),
-              subtitleBuilder: (item) => 'slug:${(item['slug'] ?? '').toString()}',
+          for (final k in ContentKind.values)
+            _SettingsItem(
+              title: k.title,
+              subtitle: const [
+                '编辑、预览与发布文章',
+                '管理分类与显示顺序',
+                '编辑页面模块',
+                '导航链接与顺序',
+                '上传和预览图片',
+              ][k.index],
+              icon: k.icon,
+              builder: (_) => k.screen(),
             ),
-          ),
-          _SettingsItem(
-            title: '内容文章',
-            subtitle: 'CMS 文章管理',
-            icon: Icons.article_outlined,
-            builder: (_) => SimpleCrudScreen(
-              title: '内容文章',
-              listPath: '/admin/api/v1/cms/posts',
-              createPath: '/admin/api/v1/cms/posts',
-              updatePath: (item) => '/admin/api/v1/cms/posts/${item['id']}',
-              deletePath: (item) => '/admin/api/v1/cms/posts/${item['id']}',
-              fields: const [
-                FieldDef(keyName: 'title', label: '标题', type: FieldType.text),
-                FieldDef(keyName: 'slug', label: '标识', type: FieldType.text),
-                FieldDef(keyName: 'content', label: '内容', type: FieldType.text),
-                FieldDef(keyName: 'status', label: '状态', type: FieldType.text),
-              ],
-              titleBuilder: (item) => (item['title'] ?? '').toString(),
-              subtitleBuilder: (item) => 'slug:${(item['slug'] ?? '').toString()}',
-            ),
-          ),
-          _SettingsItem(
-            title: '内容区块',
-            subtitle: 'CMS 区块管理（暂不可用）',
-            icon: Icons.view_module_outlined,
-            enabled: false,
-            builder: (_) => SimpleCrudScreen(
-              title: '内容区块',
-              listPath: '/admin/api/v1/cms/blocks',
-              createPath: '/admin/api/v1/cms/blocks',
-              updatePath: (item) => '/admin/api/v1/cms/blocks/${item['id']}',
-              deletePath: (item) => '/admin/api/v1/cms/blocks/${item['id']}',
-              fields: const [
-                FieldDef(keyName: 'name', label: '名称', type: FieldType.text),
-                FieldDef(keyName: 'key', label: '键名', type: FieldType.text),
-                FieldDef(keyName: 'content', label: '内容', type: FieldType.text),
-                FieldDef(keyName: 'enabled', label: '启用', type: FieldType.boolValue),
-              ],
-              titleBuilder: (item) => (item['name'] ?? item['key'] ?? '').toString(),
-              subtitleBuilder: (item) => 'key:${(item['key'] ?? '').toString()}',
-            ),
-          ),
-          _SettingsItem(
-            title: '顶部导航',
-            subtitle: '主页导航 JSON 设置',
-            icon: Icons.menu_open_outlined,
-            builder: (_) => const SettingsKvScreen(
-              title: '顶部导航',
-              exactKeys: ['site_nav_items'],
-            ),
-          ),
-          _SettingsItem(
-            title: '上传中心',
-            subtitle: '媒体文件列表与预览',
-            icon: Icons.upload_file_outlined,
-            builder: (_) => const CmsUploadsSimpleScreen(),
-          ),
         ],
       ),
       _SettingsGroup(
@@ -286,10 +264,16 @@ class SettingsScreen extends StatelessWidget {
             builder: (_) => const PermissionGroupSettingsAdvancedScreen(),
           ),
           _SettingsItem(
-            title: '插件设置',
-            subtitle: '插件状态启停',
+            title: '插件中心',
+            subtitle: '插件市场、实例管理与更新',
             icon: Icons.extension_outlined,
-            builder: (_) => const PluginsSettingsScreen(),
+            builder: (_) => const PluginCenter(),
+          ),
+          _SettingsItem(
+            title: '系统更新',
+            subtitle: '主控版本、更新设置与回滚',
+            icon: Icons.system_update_alt,
+            builder: (_) => const SystemUpdateScreen(),
           ),
           _SettingsItem(
             title: '调试中心',
@@ -306,86 +290,36 @@ class SettingsScreen extends StatelessWidget {
 class _SettingsGroupScreen extends StatelessWidget {
   final _SettingsGroup group;
   const _SettingsGroupScreen({required this.group});
-
   @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: Text(group.title)),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
-        children: group.items
-            .map(
-              (item) => Container(
-                margin: const EdgeInsets.only(bottom: 8),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: const Color(0xFFE5EAF2)),
-                ),
-                child: ListTile(
-                  leading: Icon(
-                    item.icon,
-                    color: item.enabled ? const Color(0xFF1E88E5) : const Color(0xFF94A3B8),
-                  ),
-                  title: Text(
-                    item.title,
-                    style: TextStyle(
-                      color: item.enabled ? null : const Color(0xFF94A3B8),
-                    ),
-                  ),
-                  subtitle: Text(
-                    item.subtitle,
-                    style: TextStyle(
-                      color: item.enabled ? null : const Color(0xFF94A3B8),
-                    ),
-                  ),
-                  trailing: const Icon(Icons.chevron_right_rounded),
-                  onTap: () {
-                    if (!item.enabled) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('该功能暂不可用')),
-                      );
-                      return;
-                    }
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(builder: item.builder),
-                    );
-                  },
-                ),
-              ),
-            )
-            .toList(),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: Text(group.title)),
+    body: ListView(
+      padding: const EdgeInsets.all(12),
+      children: [for (final item in group.items) _SettingTile(item)],
+    ),
+  );
 }
 
-class _GroupTile extends StatelessWidget {
-  final _SettingsGroup group;
-  const _GroupTile({required this.group});
-
+class _SettingTile extends StatelessWidget {
+  final _SettingsItem item;
+  const _SettingTile(this.item);
   @override
-  Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFFE5EAF2)),
-      ),
-      child: ListTile(
-        leading: Icon(group.icon, color: const Color(0xFF1E88E5)),
-        title: Text(group.title),
-        subtitle: Text('${group.items.length} 个子项'),
-        trailing: const Icon(Icons.chevron_right_rounded),
-        onTap: () => Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => _SettingsGroupScreen(group: group)),
+  Widget build(BuildContext context) => Material(
+    color: Colors.white,
+    child: Column(
+      children: [
+        ListTile(
+          leading: Icon(item.icon, color: blue),
+          title: Text(item.title),
+          subtitle: Text(item.subtitle, style: caption),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () =>
+              Navigator.push(context, MaterialPageRoute(builder: item.builder)),
         ),
-      ),
-    );
-  }
+        const Divider(height: 1, indent: 16),
+      ],
+    ),
+  );
 }
 
 class _ProfileCard extends StatefulWidget {
@@ -399,7 +333,6 @@ class _ProfileCard extends StatefulWidget {
 class _ProfileCardState extends State<_ProfileCard> {
   Future<Map<String, dynamic>>? _future;
   String _baseUrl = '';
-  Map<String, String> _headers = const {};
 
   @override
   void didChangeDependencies() {
@@ -408,10 +341,6 @@ class _ProfileCardState extends State<_ProfileCard> {
     final client = app.apiClient;
     if (client != null) {
       _baseUrl = client.baseUrl;
-      _headers = avatarHeaders(
-        token: app.session?.token,
-        apiKey: app.session?.apiKey,
-      );
       _future ??= client.getJson('/admin/api/v1/profile');
     }
   }
@@ -424,52 +353,40 @@ class _ProfileCardState extends State<_ProfileCard> {
         final data = snapshot.data ?? {};
         final username = (data['username'] ?? widget.username).toString();
         final email = (data['email'] ?? '').toString();
-        final avatarUrl = resolveAvatarUrl(
-          baseUrl: _baseUrl,
-          qq: data['qq']?.toString(),
-          avatarUrl: data['avatar_url']?.toString(),
-        );
+        final avatarUrl = userPhoto(_baseUrl, data);
         return Container(
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
             gradient: const LinearGradient(
-              colors: [Color(0xFF1E88E5), Color(0xFF42A5F5)],
+              colors: [Color(0xFF0052D9), Color(0xFF1677FF)],
               begin: Alignment.topLeft,
               end: Alignment.bottomRight,
             ),
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: BorderRadius.circular(3),
           ),
           child: Row(
             children: [
-              CircleAvatar(
-                radius: 24,
-                backgroundColor: Colors.white24,
-                child: avatarUrl.isNotEmpty
-                    ? ClipOval(
-                        child: Image.network(
-                          avatarUrl,
-                          width: 48,
-                          height: 48,
-                          fit: BoxFit.cover,
-                          headers: _headers.isEmpty ? null : _headers,
-                          errorBuilder: (_, __, ___) => const Icon(Icons.person, color: Colors.white),
-                        ),
-                      )
-                    : Text(
-                        username.isNotEmpty ? username.characters.first : '管',
-                        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700),
-                      ),
-              ),
+              AccountPhoto(radius: 24, url: avatarUrl, name: username),
               const SizedBox(width: 10),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(username, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 16)),
+                    Text(
+                      username,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 16,
+                      ),
+                    ),
                     const SizedBox(height: 2),
                     Text(
                       email.isEmpty ? '管理员设置中心' : email,
-                      style: const TextStyle(color: Colors.white70, fontSize: 12),
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                      ),
                     ),
                   ],
                 ),
@@ -486,7 +403,11 @@ class _SettingsGroup {
   final String title;
   final IconData icon;
   final List<_SettingsItem> items;
-  _SettingsGroup({required this.title, required this.icon, required this.items});
+  _SettingsGroup({
+    required this.title,
+    required this.icon,
+    required this.items,
+  });
 }
 
 class _SettingsItem {
@@ -494,12 +415,11 @@ class _SettingsItem {
   final String subtitle;
   final IconData icon;
   final WidgetBuilder builder;
-  final bool enabled;
+
   _SettingsItem({
     required this.title,
     required this.subtitle,
     required this.icon,
     required this.builder,
-    this.enabled = true,
   });
 }

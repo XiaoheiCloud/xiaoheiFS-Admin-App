@@ -1,5 +1,7 @@
+import 'order_detail_screen.dart';
+import '../widgets/console.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -34,6 +36,7 @@ class _UserDetailScreenState extends State<UserDetailScreen> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    if (_client != null) return;
     _client = context.read<AppState>().apiClient;
     if (_client != null) {
       _loadAll();
@@ -54,35 +57,51 @@ class _UserDetailScreenState extends State<UserDetailScreen> {
       final userResp = await client.getJson(
         '/admin/api/v1/users/${widget.userId}',
       );
-      final walletResp = await client.getJson(
-        '/admin/api/v1/wallets/${widget.userId}',
-      );
-      final ordersResp = await client.getJson(
-        '/admin/api/v1/orders',
-        query: {
-          'user_id': widget.userId.toString(),
-          'limit': '20',
-          'offset': '0',
-        },
-      );
-      final txResp = await client.getJson(
-        '/admin/api/v1/wallets/${widget.userId}/transactions',
-        query: {'limit': '20', 'offset': '0'},
-      );
-      final realnameResp = await client.getJson(
-        '/admin/api/v1/realname/records',
-        query: {
-          'user_id': widget.userId.toString(),
-          'limit': '1',
-          'offset': '0',
-        },
-      );
+      final user = Map<String, dynamic>.of(_unwrapUser(userResp));
+      final tierId = user['user_tier_group_id'] ?? user['user_tier_id'];
+      Future<void> resolveTier() async {
+        if (tierId == null || user['user_tier_name'] != null) return;
+        user['user_tier_name'] = '用户组 #$tierId';
+        try {
+          final groups = await client.getJson('/admin/api/v1/user-tiers');
+          for (final group
+              in (groups['items'] as List? ?? []).whereType<Map>()) {
+            if ((group['id'] ?? group['ID']).toString() != tierId.toString()) {
+              continue;
+            }
+            final name = (group['name'] ?? group['Name'] ?? '').toString();
+            if (name.isNotEmpty) user['user_tier_name'] = name;
+            break;
+          }
+        } catch (_) {
+          /* The role may lack user-tier read access. Keep the ID. */
+        }
+      }
+
+      final uid = widget.userId.toString();
+      final (walletResp, ordersResp, txResp, realnameResp, _) = await (
+        client.getJson('/admin/api/v1/wallets/$uid'),
+        client.getJson(
+          '/admin/api/v1/orders',
+          query: {'user_id': uid, 'limit': '20', 'offset': '0'},
+        ),
+        client.getJson(
+          '/admin/api/v1/wallets/$uid/transactions',
+          query: {'limit': '20', 'offset': '0'},
+        ),
+        client.getJson(
+          '/admin/api/v1/realname/records',
+          query: {'user_id': uid, 'limit': '1', 'offset': '0'},
+        ),
+        resolveTier(),
+      ).wait;
       final realnameItems = (realnameResp['items'] as List<dynamic>? ?? [])
           .cast<Map<String, dynamic>>();
 
+      if (!mounted) return;
       setState(() {
-        _user = _unwrapUser(userResp);
-        _wallet = (walletResp['wallet'] as Map<String, dynamic>?) ?? {};
+        _user = user;
+        _wallet = (walletResp['wallet'] as Map<String, dynamic>?) ?? walletResp;
         _orders = (ordersResp['items'] as List<dynamic>? ?? [])
             .cast<Map<String, dynamic>>();
         _walletTx = (txResp['items'] as List<dynamic>? ?? [])
@@ -115,8 +134,11 @@ class _UserDetailScreenState extends State<UserDetailScreen> {
 
   @override
   Widget build(BuildContext context) {
-    if (_loading) {
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    if (_loading && _user.isEmpty) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('用户详情')),
+        body: const Center(child: CircularProgressIndicator()),
+      );
     }
     return WillPopScope(
       onWillPop: () async {
@@ -139,7 +161,7 @@ class _UserDetailScreenState extends State<UserDetailScreen> {
                 child: Container(
                   decoration: BoxDecoration(
                     color: Theme.of(context).colorScheme.surface,
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: BorderRadius.circular(3),
                     border: Border.all(
                       color: Theme.of(
                         context,
@@ -154,7 +176,7 @@ class _UserDetailScreenState extends State<UserDetailScreen> {
                     indicatorColor: Theme.of(context).colorScheme.primary,
                     indicatorSize: TabBarIndicatorSize.tab,
                     labelStyle: const TextStyle(
-                      fontSize: 11,
+                      fontSize: 13,
                       fontWeight: FontWeight.w600,
                     ),
                     unselectedLabelStyle: const TextStyle(fontSize: 11),
@@ -193,7 +215,7 @@ class _UserDetailScreenState extends State<UserDetailScreen> {
                         padding: const EdgeInsets.all(6),
                         decoration: BoxDecoration(
                           color: Theme.of(context).colorScheme.surface,
-                          borderRadius: BorderRadius.circular(10),
+                          borderRadius: BorderRadius.circular(3),
                           border: Border.all(
                             color: Theme.of(
                               context,
@@ -201,6 +223,7 @@ class _UserDetailScreenState extends State<UserDetailScreen> {
                           ),
                         ),
                         child: _ActionBar(
+                          active: _user['status'] == 'active',
                           busy: _busy,
                           onToggle: _toggleStatus,
                           onReset: _resetPassword,
@@ -232,7 +255,27 @@ class _UserDetailScreenState extends State<UserDetailScreen> {
                       if (_orders.isEmpty)
                         const _EmptyLine(text: '暂无订单')
                       else
-                        ..._orders.map((order) => _OrderTile(order: order)),
+                        for (final order in _orders)
+                          InkWell(
+                            onTap: () async {
+                              final id = int.tryParse('${order['id']}');
+                              if (id == null) return;
+                              final changed = await Navigator.of(context)
+                                  .push<bool>(
+                                    MaterialPageRoute(
+                                      builder: (_) =>
+                                          OrderDetailScreen(orderId: id),
+                                    ),
+                                  );
+                              if (changed == true && mounted) await _loadAll();
+                            },
+                            child: Row(
+                              children: [
+                                Expanded(child: _OrderTile(order: order)),
+                                const Icon(Icons.chevron_right, color: muted),
+                              ],
+                            ),
+                          ),
                     ]),
                     _buildRefreshTabList([
                       const _SectionHeader(
@@ -266,6 +309,14 @@ class _UserDetailScreenState extends State<UserDetailScreen> {
 
   Future<void> _toggleStatus() async {
     if (_busy) return;
+    if (!await confirmAction(
+          context,
+          '${_user['status'] == 'active' ? '禁用' : '启用'}账号',
+          '用户 #${widget.userId} · ${_user['username']}，确认${_user['status'] == 'active' ? '禁用' : '启用'}账号吗？',
+        ) ||
+        !mounted) {
+      return;
+    }
     setState(() => _busy = true);
     try {
       final client = _client;
@@ -306,7 +357,14 @@ class _UserDetailScreenState extends State<UserDetailScreen> {
         ],
       ),
     );
+    if (!mounted) return;
     if (ok == true) {
+      if (controller.text.trim().isEmpty) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('请输入新密码')));
+        return;
+      }
       setState(() => _busy = true);
       try {
         final client = _client;
@@ -326,6 +384,14 @@ class _UserDetailScreenState extends State<UserDetailScreen> {
 
   Future<void> _impersonate() async {
     if (_busy) return;
+    if (!await confirmAction(
+          context,
+          '以该用户身份打开控制台',
+          '用户 #${widget.userId} · ${_user['username']}，确认以该用户身份打开控制台吗？',
+        ) ||
+        !mounted) {
+      return;
+    }
     final client = _client;
     if (client == null) return;
     final resp = await client.postJson(
@@ -338,7 +404,7 @@ class _UserDetailScreenState extends State<UserDetailScreen> {
       ).showSnackBar(const SnackBar(content: Text('未获取到用户令牌')));
       return;
     }
-    await Clipboard.setData(ClipboardData(text: token));
+    if (!mounted) return;
     final baseUrl = context.read<AppState>().apiClient?.baseUrl ?? '';
     final url = _buildImpersonateConsoleUri(baseUrl, token);
     final opened = await launchUrl(url, mode: LaunchMode.externalApplication);
@@ -351,6 +417,14 @@ class _UserDetailScreenState extends State<UserDetailScreen> {
 
   Future<void> _updateRealname() async {
     if (_busy || _realname == null) return;
+    if (!await confirmAction(
+          context,
+          '${_realnameStatus == 'verified' ? '通过' : '修改'}实名认证',
+          '用户 #${widget.userId} · ${_user['username']}，确认${_realnameStatus == 'verified' ? '通过' : '修改'}实名认证吗？',
+        ) ||
+        !mounted) {
+      return;
+    }
     setState(() => _busy = true);
     try {
       final client = _client;
@@ -372,11 +446,13 @@ class _UserDetailScreenState extends State<UserDetailScreen> {
 
 class _ActionBar extends StatelessWidget {
   final bool busy;
+  final bool active;
   final VoidCallback onToggle;
   final VoidCallback onReset;
   final VoidCallback onImpersonate;
 
   const _ActionBar({
+    required this.active,
     required this.busy,
     required this.onToggle,
     required this.onReset,
@@ -384,47 +460,25 @@ class _ActionBar extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
-    return Wrap(
-      spacing: 8,
-      runSpacing: 8,
-      children: [
-        FilledButton.icon(
-          style: FilledButton.styleFrom(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            minimumSize: const Size(0, 30),
-            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            textStyle: const TextStyle(fontSize: 11),
-          ),
-          onPressed: busy ? null : onToggle,
-          icon: const Icon(Icons.power_settings_new_rounded),
-          label: const Text('禁用/启用'),
-        ),
-        OutlinedButton.icon(
-          style: OutlinedButton.styleFrom(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            minimumSize: const Size(0, 30),
-            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            textStyle: const TextStyle(fontSize: 11),
-          ),
-          onPressed: busy ? null : onReset,
-          icon: const Icon(Icons.lock_reset_rounded),
-          label: const Text('重置密码'),
-        ),
-        OutlinedButton.icon(
-          style: OutlinedButton.styleFrom(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            minimumSize: const Size(0, 30),
-            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            textStyle: const TextStyle(fontSize: 11),
-          ),
-          onPressed: busy ? null : onImpersonate,
-          icon: const Icon(Icons.login_rounded),
-          label: const Text('以此用户登录'),
-        ),
-      ],
-    );
-  }
+  Widget build(BuildContext context) => Wrap(
+    spacing: 8,
+    runSpacing: 6,
+    children: [
+      FilledButton(
+        onPressed: busy ? null : onImpersonate,
+        child: const Text('进入控制台'),
+      ),
+      OutlinedButton(
+        onPressed: busy ? null : onReset,
+        child: const Text('重置密码'),
+      ),
+      TextButton(
+        onPressed: busy ? null : onToggle,
+        style: TextButton.styleFrom(foregroundColor: active ? danger : blue),
+        child: Text(active ? '禁用账号' : '启用账号'),
+      ),
+    ],
+  );
 }
 
 class _UserHeader extends StatelessWidget {
@@ -435,138 +489,24 @@ class _UserHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
     final status = (user['status'] ?? '').toString();
-    final role = (user['role'] ?? '').toString();
-    final username = (user['username'] ?? '-').toString();
-    final email = (user['email'] ?? '').toString();
-    final phone = (user['phone'] ?? '').toString();
-    final qq = (user['qq'] ?? '').toString();
-
-    return Container(
-      padding: const EdgeInsets.all(6),
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          colors: [
-            colorScheme.primary.withOpacity(0.08),
-            colorScheme.primary.withOpacity(0.02),
-          ],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: colorScheme.outlineVariant.withOpacity(0.5)),
-      ),
+    return Panel(
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _Avatar(url: avatarUrl, radius: 16),
-          const SizedBox(width: 4),
+          AccountPhoto(url: avatarUrl, radius: 20),
+          const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        username,
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                    _StatusPill(status: status),
-                  ],
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  'ID ${user['id'] ?? '-'} · ${role.isEmpty ? '-' : role}',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: colorScheme.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: [
-                    if (email.isNotEmpty)
-                      _ContactChip(icon: Icons.email_outlined, text: email),
-                    if (phone.isNotEmpty)
-                      _ContactChip(icon: Icons.phone_outlined, text: phone),
-                    if (qq.isNotEmpty)
-                      _ContactChip(icon: Icons.chat_outlined, text: qq),
-                  ],
-                ),
+                Text('${user['username'] ?? '-'}', style: titleStyle),
+                Text('用户 ID  ${user['id'] ?? '-'}', style: caption),
               ],
             ),
           ),
-        ],
-      ),
-    );
-  }
-}
-
-class _StatusPill extends StatelessWidget {
-  final String status;
-
-  const _StatusPill({required this.status});
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final color = _statusColor(status, colorScheme);
-    final label = _statusLabel(status);
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      decoration: BoxDecoration(
-        color: color.withOpacity(0.12),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(
-          color: color,
-          fontWeight: FontWeight.w600,
-          fontSize: 10,
-        ),
-      ),
-    );
-  }
-}
-
-class _ContactChip extends StatelessWidget {
-  final IconData icon;
-  final String text;
-
-  const _ContactChip({required this.icon, required this.text});
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      decoration: BoxDecoration(
-        color: colorScheme.surface,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: colorScheme.outlineVariant.withOpacity(0.5)),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 12, color: colorScheme.onSurfaceVariant),
-          const SizedBox(width: 4),
-          Text(
-            text,
-            style: TextStyle(
-              color: colorScheme.onSurfaceVariant,
-              fontSize: 10,
-              fontWeight: FontWeight.w500,
-            ),
+          Tag(
+            _statusLabel(status),
+            color: _statusColor(status, Theme.of(context).colorScheme),
           ),
         ],
       ),
@@ -589,82 +529,28 @@ class _QuickStatsRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Expanded(
-          child: _StatTile(
-            label: 'Available',
-            value: 'CNY ${_money(balance)}',
-            icon: Icons.account_balance_wallet_outlined,
-          ),
-        ),
-        const SizedBox(width: 4),
-        Expanded(
-          child: _StatTile(
-            label: 'Frozen',
-            value: 'CNY ${_money(frozen)}',
-            icon: Icons.lock_outline,
-          ),
-        ),
-        const SizedBox(width: 4),
-        Expanded(
-          child: _StatTile(
-            label: 'Orders',
-            value: ordersCount.toString(),
-            icon: Icons.receipt_long_outlined,
-          ),
-        ),
-        const SizedBox(width: 4),
-        Expanded(
-          child: _StatTile(
-            label: 'Transactions',
-            value: txCount.toString(),
-            icon: Icons.history,
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _StatTile extends StatelessWidget {
-  final String label;
-  final String value;
-  final IconData icon;
-
-  const _StatTile({
-    required this.label,
-    required this.value,
-    required this.icon,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.all(6),
-      decoration: BoxDecoration(
-        color: colorScheme.surface,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: colorScheme.outlineVariant.withOpacity(0.5)),
-      ),
+    Widget item(String label, String value) => Expanded(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(icon, size: 14, color: colorScheme.primary),
-          const SizedBox(height: 6),
-          Text(
-            value,
-            style: Theme.of(
-              context,
-            ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+          Text(label, style: caption),
+          const SizedBox(height: 4),
+          Text(value, style: titleStyle),
+        ],
+      ),
+    );
+    return Panel(
+      child: Column(
+        children: [
+          Row(
+            children: [
+              item('账户余额（元）', _money(balance)),
+              item('冻结金额（元）', _money(frozen)),
+            ],
           ),
-          const SizedBox(height: 2),
-          Text(
-            label,
-            style: Theme.of(context).textTheme.labelSmall?.copyWith(
-              color: colorScheme.onSurfaceVariant,
-            ),
+          const Divider(height: 24),
+          Row(
+            children: [item('近期订单', '$ordersCount'), item('近期流水', '$txCount')],
           ),
         ],
       ),
@@ -674,89 +560,29 @@ class _StatTile extends StatelessWidget {
 
 class _UserInfoPanel extends StatelessWidget {
   final Map<String, dynamic> user;
-
   const _UserInfoPanel({required this.user});
-
   @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final items = <_InfoRow>[
-      _InfoRow(label: 'Email', value: user['email']?.toString() ?? '-'),
-      _InfoRow(label: 'Phone', value: user['phone']?.toString() ?? '-'),
-      _InfoRow(label: 'QQ', value: user['qq']?.toString() ?? '-'),
-      _InfoRow(
-        label: 'Status',
-        value: _statusLabel(user['status']?.toString() ?? ''),
-      ),
-      _InfoRow(label: 'Role', value: user['role']?.toString() ?? '-'),
-      _InfoRow(
-        label: 'Created',
-        value: _formatLocal(user['created_at']?.toString() ?? ''),
-        fullWidth: true,
-      ),
-    ];
-
-    return Container(
-      padding: const EdgeInsets.all(6),
-      decoration: BoxDecoration(
-        color: colorScheme.surface,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: colorScheme.outlineVariant.withOpacity(0.5)),
-      ),
-      child: Wrap(
-        spacing: 8,
-        runSpacing: 6,
-        children: items.map((item) {
-          return SizedBox(
-            width: item.fullWidth
-                ? double.infinity
-                : (MediaQuery.of(context).size.width - 16 * 2 - 12) / 2,
-            child: item,
-          );
-        }).toList(),
-      ),
-    );
-  }
-}
-
-class _InfoRow extends StatelessWidget {
-  final String label;
-  final String value;
-  final bool fullWidth;
-
-  const _InfoRow({
-    required this.label,
-    required this.value,
-    this.fullWidth = false,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
+  Widget build(BuildContext context) => Panel(
+    title: '用户资料',
+    child: Column(
       children: [
-        SizedBox(
-          width: 52,
-          child: Text(
-            label,
-            style: Theme.of(context).textTheme.bodySmall?.copyWith(
-              color: colorScheme.onSurfaceVariant,
-            ),
-          ),
+        InfoLine('邮箱', '${user['email'] ?? '-'}', copy: true),
+        InfoLine('手机', '${user['phone'] ?? '-'}'),
+        InfoLine('QQ', '${user['qq'] ?? '-'}'),
+        InfoLine(
+          '用户组',
+          '${user['user_tier_name'] ?? user['user_tier_id'] ?? '-'}',
         ),
-        const SizedBox(width: 4),
-        Expanded(
-          child: Text(
-            value,
-            style: Theme.of(
-              context,
-            ).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
-          ),
+        if (user['user_tier_expire_at'] != null)
+          InfoLine('到期时间', _formatLocal('${user['user_tier_expire_at']}')),
+        InfoLine(
+          '角色',
+          user['role'] == 'user' ? '普通用户' : '${user['role'] ?? '-'}',
         ),
+        InfoLine('注册时间', _formatLocal('${user['created_at'] ?? ''}')),
       ],
-    );
-  }
+    ),
+  );
 }
 
 class _WalletSummaryCard extends StatelessWidget {
@@ -772,7 +598,7 @@ class _WalletSummaryCard extends StatelessWidget {
       padding: const EdgeInsets.all(6),
       decoration: BoxDecoration(
         color: colorScheme.surface,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(3),
         border: Border.all(color: colorScheme.outlineVariant.withOpacity(0.5)),
       ),
       child: Row(
@@ -781,7 +607,7 @@ class _WalletSummaryCard extends StatelessWidget {
             child: _MoneyTile(
               label: '可用余额',
               value: _money(balance),
-              color: const Color(0xFF00A68C),
+              color: const Color(0xFF00875A),
             ),
           ),
           const SizedBox(width: 4),
@@ -789,7 +615,7 @@ class _WalletSummaryCard extends StatelessWidget {
             child: _MoneyTile(
               label: '冻结余额',
               value: _money(frozen),
-              color: const Color(0xFFEF6C00),
+              color: const Color(0xFFB95400),
             ),
           ),
         ],
@@ -816,7 +642,7 @@ class _MoneyTile extends StatelessWidget {
       padding: const EdgeInsets.all(6),
       decoration: BoxDecoration(
         color: color.withOpacity(0.1),
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(3),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -861,7 +687,7 @@ class _SectionHeader extends StatelessWidget {
             padding: const EdgeInsets.all(6),
             decoration: BoxDecoration(
               color: colorScheme.primaryContainer.withOpacity(0.5),
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(3),
             ),
             child: Icon(icon, size: 14, color: colorScheme.primary),
           ),
@@ -878,7 +704,7 @@ class _SectionHeader extends StatelessWidget {
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
               decoration: BoxDecoration(
                 color: colorScheme.primaryContainer.withOpacity(0.6),
-                borderRadius: BorderRadius.circular(999),
+                borderRadius: BorderRadius.circular(3),
               ),
               child: Text(
                 count.toString(),
@@ -919,7 +745,7 @@ class _RealnameCard extends StatelessWidget {
       padding: const EdgeInsets.all(6),
       decoration: BoxDecoration(
         color: colorScheme.surface,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(3),
         border: Border.all(color: colorScheme.outlineVariant.withOpacity(0.5)),
       ),
       child: Column(
@@ -1002,46 +828,6 @@ class _InfoCard extends StatelessWidget {
   }
 }
 
-class _Avatar extends StatelessWidget {
-  final String url;
-  final double radius;
-
-  const _Avatar({required this.url, required this.radius});
-
-  @override
-  Widget build(BuildContext context) {
-    final size = radius * 2;
-    if (url.isEmpty) {
-      return CircleAvatar(radius: radius, child: const Icon(Icons.person));
-    }
-    final session = context.read<AppState>().session;
-    final headers = avatarHeaders(
-      token: session?.token,
-      apiKey: session?.apiKey,
-    );
-    return CircleAvatar(
-      radius: radius,
-      backgroundColor: Theme.of(context).colorScheme.surface,
-      child: ClipOval(
-        child: Image.network(
-          url,
-          width: size,
-          height: size,
-          fit: BoxFit.cover,
-          headers: headers.isEmpty ? null : headers,
-          errorBuilder: (context, error, stack) {
-            return SizedBox(
-              width: size,
-              height: size,
-              child: const Icon(Icons.person),
-            );
-          },
-        ),
-      ),
-    );
-  }
-}
-
 class _EmptyLine extends StatelessWidget {
   final String text;
 
@@ -1071,7 +857,7 @@ class _OrderTile extends StatelessWidget {
       padding: const EdgeInsets.all(6),
       decoration: BoxDecoration(
         color: colorScheme.surface,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(3),
         border: Border.all(color: colorScheme.outlineVariant.withOpacity(0.5)),
       ),
       child: Row(
@@ -1080,7 +866,7 @@ class _OrderTile extends StatelessWidget {
             padding: const EdgeInsets.all(6),
             decoration: BoxDecoration(
               color: colorScheme.primary.withOpacity(0.1),
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(3),
             ),
             child: Icon(
               Icons.receipt_long,
@@ -1143,7 +929,7 @@ class _WalletTxTile extends StatelessWidget {
       padding: const EdgeInsets.all(6),
       decoration: BoxDecoration(
         color: colorScheme.surface,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(3),
         border: Border.all(color: colorScheme.outlineVariant.withOpacity(0.5)),
       ),
       child: Row(
@@ -1152,7 +938,7 @@ class _WalletTxTile extends StatelessWidget {
             padding: const EdgeInsets.all(6),
             decoration: BoxDecoration(
               color: colorScheme.secondary.withOpacity(0.1),
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(3),
             ),
             child: Icon(
               Icons.account_balance_wallet,
@@ -1204,11 +990,11 @@ class _WalletTxTile extends StatelessWidget {
 Color _statusColor(String status, ColorScheme scheme) {
   switch (status) {
     case 'active':
-      return const Color(0xFF00A68C);
+      return const Color(0xFF00875A);
     case 'pending':
-      return const Color(0xFFEF6C00);
+      return const Color(0xFFB95400);
     case 'blocked':
-      return const Color(0xFFD32F2F);
+      return const Color(0xFFC13430);
     default:
       return scheme.outline;
   }
@@ -1243,11 +1029,7 @@ String _money(dynamic value) {
 }
 
 String _avatarUrl(Map<String, dynamic> user, String baseUrl) {
-  return resolveAvatarUrl(
-    baseUrl: baseUrl,
-    qq: user['qq']?.toString(),
-    avatarUrl: user['avatar_url']?.toString() ?? user['avatar']?.toString(),
-  );
+  return userPhoto(baseUrl, user);
 }
 
 Map<String, dynamic> _unwrapUser(Map<String, dynamic> raw) {

@@ -43,3 +43,20 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# Local settings and signing material
+.claude/
+android/build/
+*.jks
+*.p12
+*.keystore
+*.pem
+*.key
+.env
+.env.*
+key.properties
+google-services.json
+GoogleService-Info.plist
+
+android/.kotlin/
+__pycache__/

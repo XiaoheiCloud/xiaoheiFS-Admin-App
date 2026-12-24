@@ -1,3 +1,11 @@
+import 'dart:async';
+import 'market/controller.dart' show Data, PluginCache, categories, now;
+import 'market/capabilities.dart';
+import 'payment_providers_screen.dart';
+import 'coupon_editor.dart';
+import 'cms/editor.dart';
+import '../services/avatar.dart';
+import '../widgets/console.dart';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -7,13 +15,26 @@ import 'package:provider/provider.dart';
 import '../app_state.dart';
 
 class PluginsSettingsScreen extends StatefulWidget {
-  const PluginsSettingsScreen({super.key});
+  const PluginsSettingsScreen({
+    super.key,
+    required this.onChanged,
+    required this.preventLaunch,
+    required this.catalog,
+    required this.onDetails,
+    required this.onMarket,
+  });
+  final List<Data> catalog;
+  final ValueChanged<Data> onDetails;
+  final VoidCallback? onMarket;
+  final bool preventLaunch;
+  final VoidCallback onChanged;
 
   @override
   State<PluginsSettingsScreen> createState() => _PluginsSettingsScreenState();
 }
 
 class _PluginsSettingsScreenState extends State<PluginsSettingsScreen> {
+  Timer? _timer;
   bool _loading = false;
   String _error = '';
   List<Map<String, dynamic>> _items = [];
@@ -24,12 +45,30 @@ class _PluginsSettingsScreenState extends State<PluginsSettingsScreen> {
   String _busyKey = '';
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _load();
+  void initState() {
+    super.initState();
+    final api = context.read<AppState>().apiClient;
+    if (api == null) return;
+    final cache = PluginCache.of(api);
+    _items = cache.installed ?? [];
+    if (cache.installed == null || now - cache.listed >= 30) unawaited(_load());
+    _timer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+          ModalRoute.of(context)?.isCurrent == true &&
+          _busyKey.isEmpty) {
+        unawaited(_load());
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
   }
 
   Future<void> _load() async {
+    if (!mounted || _loading) return;
     final client = context.read<AppState>().apiClient;
     if (client == null) return;
     setState(() {
@@ -43,6 +82,9 @@ class _PluginsSettingsScreenState extends State<PluginsSettingsScreen> {
           .where((e) => e.isNotEmpty)
           .toList();
       if (!mounted) return;
+      PluginCache.of(client)
+        ..installed = rows
+        ..listed = now;
       setState(() => _items = rows);
     } catch (e) {
       if (!mounted) return;
@@ -57,14 +99,23 @@ class _PluginsSettingsScreenState extends State<PluginsSettingsScreen> {
     if (client == null) return;
     final cat = _asStr(row['category']);
     final pid = _asStr(row['plugin_id']);
-    final iid = _asStr(row['instance_id']).isEmpty ? 'default' : _asStr(row['instance_id']);
+    final iid = _asStr(row['instance_id']).isEmpty
+        ? 'default'
+        : _asStr(row['instance_id']);
     if (cat.isEmpty || pid.isEmpty) return;
     final key = '$cat/$pid/$iid';
-    setState(() => _busyKey = key);
+    setState(() {
+      _busyKey = key;
+      _error = '';
+    });
     try {
-      await client.postJson('/admin/api/v1/plugins/$cat/$pid/$iid/${enable ? 'enable' : 'disable'}');
+      await client.postJson(
+        '/admin/api/v1/plugins/$cat/$pid/$iid/${enable ? 'enable' : 'disable'}',
+      );
       row['enabled'] = enable;
-      if (mounted) setState(() {});
+      if (mounted) await _load();
+    } catch (e) {
+      if (mounted) setState(() => _error = '状态切换失败，请核对签名、授权和配置');
     } finally {
       if (mounted) setState(() => _busyKey = '');
     }
@@ -75,46 +126,106 @@ class _PluginsSettingsScreenState extends State<PluginsSettingsScreen> {
     if (client == null) return;
     final cat = _asStr(row['category']);
     final pid = _asStr(row['plugin_id']);
-    final iid = _asStr(row['instance_id']).isEmpty ? 'default' : _asStr(row['instance_id']);
+    final iid = _asStr(row['instance_id']).isEmpty
+        ? 'default'
+        : _asStr(row['instance_id']);
     if (cat.isEmpty || pid.isEmpty) return;
-    await client.deleteJson('/admin/api/v1/plugins/$cat/$pid/$iid');
-    await _load();
+    if (!await confirmAction(
+          context,
+          '卸载插件实例',
+          '确认卸载 $pid 的 $iid 实例？卸载最后一个实例可能移除插件文件。',
+          confirm: '卸载',
+          destructive: true,
+        ) ||
+        !mounted) {
+      return;
+    }
+    setState(() => _busyKey = '$cat/$pid/$iid');
+    try {
+      await client.deleteJson('/admin/api/v1/plugins/$cat/$pid/$iid');
+      if (!mounted) return;
+      widget.onChanged();
+      await _load();
+    } catch (e) {
+      if (mounted) setState(() => _error = '卸载失败，请刷新后核对');
+    } finally {
+      if (mounted) setState(() => _busyKey = '');
+    }
   }
+
+  bool _allowNewInstance(String category) => category == 'sms' || category == 'kyc';
 
   Future<void> _addInstance(Map<String, dynamic> row) async {
     final client = context.read<AppState>().apiClient;
     if (client == null) return;
     final cat = _asStr(row['category']);
     final pid = _asStr(row['plugin_id']);
-    if (cat.isEmpty || pid.isEmpty) return;
+    if (!_allowNewInstance(cat) || pid.isEmpty) return;
     final ctl = TextEditingController();
     final ok = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('新增实例'),
-        content: TextField(
-          controller: ctl,
-          decoration: const InputDecoration(labelText: 'instance_id（可留空自动生成）'),
+        scrollable: true,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '每个实例可以独立配置和启停。',
+              style: secondary,
+            ),
+            const SizedBox(height: 18),
+            TextField(
+              controller: ctl,
+              decoration: const InputDecoration(
+                labelText: '实例 ID',
+                hintText: '留空自动生成',
+              ),
+            ),
+          ],
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('创建')),
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('创建'),
+          ),
         ],
       ),
     );
-    if (ok != true) return;
-    await client.postJson('/admin/api/v1/plugins/$cat/$pid/instances', body: {
-      'instance_id': ctl.text.trim(),
-    });
-    await _load();
+    if (ok != true || !mounted) return;
+    try {
+      await client.postJson(
+        '/admin/api/v1/plugins/$cat/$pid/instances',
+        body: {'instance_id': ctl.text.trim()},
+      );
+      if (mounted) await _load();
+    } catch (e) {
+      if (mounted) setState(() => _error = '新增实例失败，请刷新后核对');
+    }
   }
 
   Future<void> _openConfig(Map<String, dynamic> row) async {
+    if (row['category'] == 'automation') return;
+    if (row['category'] == 'payment') {
+      final saved = await Navigator.push<bool>(
+        context,
+        MaterialPageRoute(builder: (_) => ParameterScreen(plugin: row)),
+      );
+      if (saved == true && mounted) await _load();
+      return;
+    }
     final client = context.read<AppState>().apiClient;
     if (client == null) return;
     final cat = _asStr(row['category']);
     final pid = _asStr(row['plugin_id']);
-    final iid = _asStr(row['instance_id']).isEmpty ? 'default' : _asStr(row['instance_id']);
+    final iid = _asStr(row['instance_id']).isEmpty
+        ? 'default'
+        : _asStr(row['instance_id']);
     if (cat.isEmpty || pid.isEmpty) return;
 
     Map<String, dynamic> schema = {};
@@ -137,6 +248,7 @@ class _PluginsSettingsScreenState extends State<PluginsSettingsScreen> {
       error = e.toString();
     }
 
+    final canSave = error.isEmpty;
     final props = _asMap(schema['properties']);
     final required = _toList(schema['required'], const <String>[]);
 
@@ -145,7 +257,9 @@ class _PluginsSettingsScreenState extends State<PluginsSettingsScreen> {
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, setModal) => AlertDialog(
-          title: Text('配置 ${_asStr(row['name']).isEmpty ? pid : _asStr(row['name'])}'),
+          title: Text(
+            '配置 ${_asStr(row['name']).isEmpty ? pid : _asStr(row['name'])}',
+          ),
           content: SizedBox(
             width: 520,
             child: SingleChildScrollView(
@@ -155,14 +269,18 @@ class _PluginsSettingsScreenState extends State<PluginsSettingsScreen> {
                   if (error.isNotEmpty)
                     Padding(
                       padding: const EdgeInsets.only(bottom: 8),
-                      child: Text('读取配置失败：$error'),
+                      child: Text(error),
                     ),
                   ...props.entries.map((entry) {
                     final key = entry.key;
                     final def = _asMap(entry.value);
                     final type = _asStr(def['type']).toLowerCase();
-                    final title = _asStr(def['title']).isEmpty ? key : _asStr(def['title']);
-                    final enums = (def['enum'] as List<dynamic>? ?? []).map((e) => e.toString()).toList();
+                    final title = _asStr(def['title']).isEmpty
+                        ? key
+                        : _asStr(def['title']);
+                    final enums = (def['enum'] as List<dynamic>? ?? [])
+                        .map((e) => e.toString())
+                        .toList();
                     final must = required.contains(key);
                     if (type == 'boolean') {
                       final current = model[key] == true;
@@ -178,9 +296,17 @@ class _PluginsSettingsScreenState extends State<PluginsSettingsScreen> {
                         padding: const EdgeInsets.only(bottom: 8),
                         child: DropdownButtonFormField<String>(
                           value: current.isEmpty ? null : current,
-                          decoration: InputDecoration(labelText: must ? '$title *' : title),
-                          items: enums.map((v) => DropdownMenuItem(value: v, child: Text(v))).toList(),
-                          onChanged: (v) => setModal(() => model[key] = v ?? ''),
+                          decoration: InputDecoration(
+                            labelText: must ? '$title *' : title,
+                          ),
+                          items: enums
+                              .map(
+                                (v) =>
+                                    DropdownMenuItem(value: v, child: Text(v)),
+                              )
+                              .toList(),
+                          onChanged: (v) =>
+                              setModal(() => model[key] = v ?? ''),
                         ),
                       );
                     }
@@ -203,33 +329,56 @@ class _PluginsSettingsScreenState extends State<PluginsSettingsScreen> {
                           }
                           model[key] = v;
                         },
-                        decoration: InputDecoration(labelText: must ? '$title *' : title),
+                        decoration: InputDecoration(
+                          labelText: must ? '$title *' : title,
+                        ),
                       ),
                     );
                   }),
                   const SizedBox(height: 8),
-                  TextField(
-                    controller: TextEditingController(text: rawJson),
-                    maxLines: 8,
-                    onChanged: (v) => rawJson = v,
-                    decoration: const InputDecoration(labelText: '原始 JSON（高级）'),
-                  ),
+                  if (props.isEmpty)
+                    TextField(
+                      controller: TextEditingController(text: rawJson),
+                      maxLines: 8,
+                      onChanged: (v) => rawJson = v,
+                      decoration: const InputDecoration(
+                        labelText: '原始 JSON（高级）',
+                      ),
+                    ),
                 ],
               ),
             ),
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('取消'),
+            ),
             FilledButton(
-              onPressed: () async {
-                Map<String, dynamic> payload = model;
-                final parsedRaw = _tryDecodeObject(rawJson);
-                if (parsedRaw != null) payload = parsedRaw;
-                await client.putJson('/admin/api/v1/plugins/$cat/$pid/$iid/config', body: {
-                  'config_json': jsonEncode(payload),
-                });
-                if (context.mounted) Navigator.pop(context);
-              },
+              onPressed: !canSave
+                  ? null
+                  : () async {
+                      Map<String, dynamic> payload = model;
+                      final parsedRaw = _tryDecodeObject(rawJson);
+                      if (props.isEmpty && parsedRaw == null) {
+                        setModal(() => error = '配置必须是有效的 JSON 对象');
+                        return;
+                      }
+                      if (parsedRaw != null && props.isEmpty) {
+                        payload = parsedRaw;
+                      }
+                      try {
+                        await client.putJson(
+                          '/admin/api/v1/plugins/$cat/$pid/$iid/config',
+                          body: {'config_json': jsonEncode(payload)},
+                        );
+                        if (context.mounted) Navigator.pop(context);
+                      } catch (_) {
+                        if (context.mounted) {
+                          setModal(() => error = '保存失败，请检查参数和权限');
+                        }
+                      }
+                    },
               child: const Text('保存'),
             ),
           ],
@@ -250,6 +399,9 @@ class _PluginsSettingsScreenState extends State<PluginsSettingsScreen> {
           .toList();
       if (!mounted) return;
       setState(() => _discovered = rows);
+    } catch (e) {
+      if (mounted) setState(() => _error = '目录发现失败，请检查权限');
+      return;
     } finally {
       if (mounted) setState(() => _discoverLoading = false);
     }
@@ -270,33 +422,102 @@ class _PluginsSettingsScreenState extends State<PluginsSettingsScreen> {
                 child: _discoverLoading
                     ? const Center(child: CircularProgressIndicator())
                     : _discovered.isEmpty
-                        ? const Center(child: Text('未发现可导入插件'))
-                        : ListView.builder(
-                            itemCount: _discovered.length,
-                            itemBuilder: (context, index) {
-                              final row = _discovered[index];
-                              final cat = _asStr(row['category']);
-                              final pid = _asStr(row['plugin_id']);
-                              return ListTile(
-                                title: Text(_asStr(row['name']).isEmpty ? pid : _asStr(row['name'])),
-                                subtitle: Text('$cat/$pid  签名:${_asStr(row['signature_status']).isEmpty ? '-' : _asStr(row['signature_status'])}'),
-                                trailing: FilledButton(
-                                  onPressed: () async {
-                                    final client = context.read<AppState>().apiClient;
-                                    if (client == null) return;
-                                    await client.postJson('/admin/api/v1/plugins/$cat/$pid/import');
-                                    if (!context.mounted) return;
+                    ? const Center(child: Text('未发现可导入插件'))
+                    : ListView.builder(
+                        itemCount: _discovered.length,
+                        itemBuilder: (context, index) {
+                          final row = _discovered[index];
+                          final cat = _asStr(row['category']);
+                          final pid = _asStr(row['plugin_id']);
+                          return ListTile(
+                            title: Text(
+                              _asStr(row['name']).isEmpty
+                                  ? pid
+                                  : _asStr(row['name']),
+                            ),
+                            subtitle: Text(
+                              '$cat/$pid  签名:${_asStr(row['signature_status']).isEmpty ? '-' : _asStr(row['signature_status'])}',
+                            ),
+                            trailing: FilledButton(
+                              onPressed: () async {
+                                final client = context
+                                    .read<AppState>()
+                                    .apiClient;
+                                if (client == null) return;
+                                String? password;
+                                if (row['signature_status'] != 'official') {
+                                  String input = '';
+                                  password = await showDialog<String>(
+                                    context: context,
+                                    builder: (ctx) => AlertDialog(
+                                      title: const Text('导入非官方签名插件'),
+                                      scrollable: true,
+                                      content: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Notice(
+                                            '请先核对 $cat/$pid 的来源。主控需要验证管理员密码。',
+                                            warning: true,
+                                          ),
+                                          const SizedBox(height: 12),
+                                          TextField(
+                                            obscureText: true,
+                                            enableSuggestions: false,
+                                            autocorrect: false,
+                                            onChanged: (v) => input = v,
+                                            decoration: const InputDecoration(
+                                              labelText: '管理员密码',
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                      actions: [
+                                        TextButton(
+                                          onPressed: () => Navigator.pop(ctx),
+                                          child: const Text('取消'),
+                                        ),
+                                        FilledButton(
+                                          onPressed: () =>
+                                              Navigator.pop(ctx, input.trim()),
+                                          child: const Text('确认导入'),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                  if (password == null ||
+                                      password.isEmpty ||
+                                      !context.mounted) {
+                                    return;
+                                  }
+                                }
+                                try {
+                                  await client.postJson(
+                                    '/admin/api/v1/plugins/$cat/$pid/import',
+                                    body: {'admin_password': password ?? ''},
+                                  );
+                                } catch (e) {
+                                  if (context.mounted) {
                                     ScaffoldMessenger.of(context).showSnackBar(
-                                      const SnackBar(content: Text('导入成功')),
+                                      const SnackBar(
+                                        content: Text('导入失败，请检查管理员密码、授权和签名。'),
+                                      ),
                                     );
-                                    Navigator.pop(context);
-                                    await _load();
-                                  },
-                                  child: const Text('导入'),
-                                ),
-                              );
-                            },
-                          ),
+                                  }
+                                  return;
+                                }
+                                if (mounted) widget.onChanged();
+                                if (!context.mounted) return;
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(content: Text('导入成功')),
+                                );
+                                Navigator.pop(context);
+                                await _load();
+                              },
+                              child: const Text('导入'),
+                            ),
+                          );
+                        },
+                      ),
               ),
             ],
           ),
@@ -311,140 +532,364 @@ class _PluginsSettingsScreenState extends State<PluginsSettingsScreen> {
       final cat = _asStr(it['category']);
       if (_category != 'all' && cat != _category) return false;
       if (kw.isEmpty) return true;
-      final hay = '${_asStr(it['name'])} ${_asStr(it['plugin_id'])} ${_asStr(it['instance_id'])} $cat'.toLowerCase();
+      final hay =
+          '${title(it)} ${_asStr(it['name'])} ${_asStr(it['plugin_id'])} ${_asStr(it['instance_id'])} $cat'
+              .toLowerCase();
       return hay.contains(kw);
     }).toList();
   }
 
+  Data? match(Data r) => widget.catalog
+      .where(
+        (p) =>
+            p['plugin_id'] == r['plugin_id'] && p['Category'] == r['category'],
+      )
+      .firstOrNull;
+  String title(Data r) =>
+      match(r)?['Title'] ??
+      (_asStr(r['name']).isEmpty ? _asStr(r['plugin_id']) : _asStr(r['name']));
+
+  void _capabilities(Data row) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(child: Text(title(row), style: titleStyle)),
+                  IconButton(
+                    icon: const Icon(Icons.close),
+                    onPressed: () => Navigator.pop(ctx),
+                  ),
+                ],
+              ),
+              InfoLine('插件 ID', _asStr(row['plugin_id']), copy: true),
+              InfoLine(
+                '实例',
+                _asStr(row['instance_id']).isEmpty
+                    ? '默认实例'
+                    : _asStr(row['instance_id']),
+              ),
+              const SizedBox(height: 10),
+              PluginCapabilities(_asMap(row['manifest'])['capabilities']),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _card(Data row) {
+    final cat = _asStr(row['category']);
+    final id = _asStr(row['instance_id']);
+    final item = match(row);
+    final enabled = row['enabled'] == true;
+    final status = _asStr(
+      row['health_status'],
+    ).toLowerCase().replaceFirst('health_status_', '');
+    final health = !enabled
+        ? '已停用'
+        : const {
+                'ok': '运行正常',
+                'degraded': '运行异常',
+                'error': '故障',
+                'unknown': '状态未知',
+              }[status] ??
+              '等待检测';
+    final sig = _asStr(row['signature_status']);
+    final signature =
+        const {
+          'official': '官方已验证',
+          'local': '开发者已验证',
+          'unsigned': '未签名',
+          'untrusted': '未知密钥',
+          'invalid': '签名无效',
+          'modified': '内容被修改',
+        }[sig] ??
+        '签名未知';
+    final busy = _busyKey.isNotEmpty;
+    final instance = id == '' || id == 'default' ? '默认实例' : id;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Divider(height: 16),
+        Row(
+          children: [
+            SizedBox.square(dimension: 38, child: pluginIcon(item ?? {})),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title(row),
+                    style: titleStyle,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  Text(
+                    '${categories[cat] ?? cat} · v${row['version'] ?? '—'} · $instance',
+                    style: caption,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+            ),
+            Transform.scale(
+              scale: .85,
+              child: Switch(
+                value: enabled,
+                onChanged:
+                    busy || _loading || (!enabled && widget.preventLaunch)
+                    ? null
+                    : (b) => _toggle(row, b),
+              ),
+            ),
+          ],
+        ),
+        Row(
+          children: [
+            Expanded(
+              child: Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Tag(signature, color: sig == 'official' ? success : amber),
+                  Tag(
+                    health,
+                    color: !enabled
+                        ? muted
+                        : status == 'ok'
+                        ? success
+                        : amber,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 6),
+            if (item != null) _compact('商店详情 ›', () => widget.onDetails(item)),
+          ],
+        ),
+        if (cat == 'automation')
+          const Text('连接参数请在「商品与计费 → 商品类型」中设置。', style: caption),
+        if (enabled && _asStr(row['health_message']).isNotEmpty)
+          Text(_asStr(row['health_message']), style: caption),
+        Row(
+          children: [
+            Expanded(
+              child: Wrap(
+                spacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (cat != 'automation') _compact('配置', () => _openConfig(row)),
+                  _compact('能力详情', () => _capabilities(row)),
+                  if (cat == 'payment')
+                    _compact(
+                      '支付方式',
+                      () => Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => const PaymentProvidersScreen(),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 6),
+            PopupMenuButton<String>(
+              enabled: !busy,
+              tooltip: '更多操作',
+              onSelected: (v) {
+                if (v == 'create') {
+                  _addInstance(row);
+                } else {
+                  _deleteInstance(row);
+                }
+              },
+              itemBuilder: (_) => [
+                if (_allowNewInstance(cat))
+                  const PopupMenuItem(value: 'create', child: Text('新增实例')),
+                const PopupMenuItem(
+                  value: 'delete',
+                  child: Text('卸载实例', style: TextStyle(color: danger)),
+                ),
+              ],
+              child: const Padding(
+                padding: EdgeInsets.symmetric(vertical: 9),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text('更多', style: secondary),
+                    Icon(Icons.arrow_drop_down, size: 16),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _tool(
+    String label,
+    IconData icon,
+    VoidCallback? onPressed, {
+    bool primary = false,
+    int flex = 4,
+    String? hint,
+  }) {
+    final child = FittedBox(
+      fit: BoxFit.scaleDown,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 17),
+          const SizedBox(width: 5),
+          Text(label, style: const TextStyle(fontSize: 14)),
+        ],
+      ),
+    );
+    const padding = EdgeInsets.symmetric(horizontal: 6);
+    return Expanded(
+      flex: flex,
+      child: SizedBox(
+        height: 40,
+        child: Tooltip(
+          message: hint ?? label,
+          child: primary
+              ? FilledButton(
+                  style: FilledButton.styleFrom(padding: padding),
+                  onPressed: onPressed,
+                  child: child,
+                )
+              : OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                    padding: padding,
+                    backgroundColor: Colors.white,
+                    side: const BorderSide(color: rule),
+                    foregroundColor: ink,
+                  ),
+                  onPressed: onPressed,
+                  child: child,
+                ),
+        ),
+      ),
+    );
+  }
+
+  Widget _compact(String name, VoidCallback onTap) => TextButton(
+    style: TextButton.styleFrom(
+      minimumSize: const Size(0, 36),
+      padding: const EdgeInsets.symmetric(horizontal: 3),
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    ),
+    onPressed: onTap,
+    child: Text(name, style: const TextStyle(fontSize: 13)),
+  );
+
   @override
   Widget build(BuildContext context) {
     final rows = _filtered();
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('插件设置'),
-        actions: [
-          IconButton(
-            onPressed: _loading ? null : _openDiscover,
-            icon: const Icon(Icons.travel_explore),
-            tooltip: '从目录发现',
-          ),
-          IconButton(
-            onPressed: _loading ? null : _load,
-            icon: const Icon(Icons.refresh),
-          ),
-        ],
-      ),
-      body: RefreshIndicator(
-        onRefresh: _load,
-        child: ListView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    onChanged: (v) => setState(() => _keyword = v),
-                    decoration: const InputDecoration(
-                      isDense: true,
-                      hintText: '搜索插件名 / plugin_id',
-                      prefixIcon: Icon(Icons.search, size: 18),
-                    ),
-                  ),
-                ),
+    return RefreshIndicator(
+      onRefresh: _load,
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(12),
+        children: [
+          Row(
+            children: [
+              _tool('刷新', Icons.refresh, _loading ? null : _load, flex: 3),
+              const SizedBox(width: 8),
+              _tool(
+                '发现插件',
+                Icons.folder_open_outlined,
+                _loading || _discoverLoading ? null : _openDiscover,
+                hint: '发现磁盘插件',
+              ),
+              if (widget.onMarket != null) ...[
                 const SizedBox(width: 8),
-                DropdownButton<String>(
-                  value: _category,
-                  items: const [
-                    DropdownMenuItem(value: 'all', child: Text('全部')),
-                    DropdownMenuItem(value: 'payment', child: Text('payment')),
-                    DropdownMenuItem(value: 'sms', child: Text('sms')),
-                    DropdownMenuItem(value: 'kyc', child: Text('kyc')),
-                    DropdownMenuItem(value: 'automation', child: Text('automation')),
+                _tool('市场安装', Icons.add, widget.onMarket, primary: true),
+              ],
+            ],
+          ),
+          const SizedBox(height: 8),
+          Panel(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    for (final e in const {
+                      'all': '全部',
+                      'payment': '支付',
+                      'sms': '短信',
+                      'kyc': '实名认证',
+                      'automation': '自动化',
+                    }.entries)
+                      Expanded(
+                        flex: e.value.length,
+                        child: InkWell(
+                          onTap: () => setState(() => _category = e.key),
+                          child: Container(
+                            alignment: Alignment.center,
+                            height: 34,
+                            color: _category == e.key ? tint : null,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                e.value,
+                                style: TextStyle(
+                                  color: _category == e.key ? blue : ink,
+                                  fontSize: 14,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                   ],
-                  onChanged: (v) => setState(() => _category = v ?? 'all'),
                 ),
+                const SizedBox(height: 10),
+                TextField(
+                  decoration: const InputDecoration(
+                    prefixIcon: Icon(Icons.search, size: 18),
+                    isDense: true,
+                    hintText: '搜索插件名、标识或实例',
+                  ),
+                  onChanged: (s) => setState(() => _keyword = s),
+                ),
+                if (widget.preventLaunch)
+                  const Notice('市场安全信息已过期，请检查更新后再启动插件。', warning: true),
+                if (_error != '') Notice(_error, warning: true),
+                if (_loading && _items.isEmpty)
+                  const LinearProgressIndicator()
+                else if (rows.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.all(26),
+                    child: Center(
+                      child: Text(
+                        _items.isEmpty ? '暂无插件' : '没有匹配的插件',
+                        style: secondary,
+                      ),
+                    ),
+                  )
+                else
+                  for (final row in rows) _card(row),
               ],
             ),
-            const SizedBox(height: 10),
-            if (_error.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Text('加载失败：$_error'),
-              ),
-            if (_loading && _items.isEmpty)
-              const Padding(
-                padding: EdgeInsets.only(top: 80),
-                child: Center(child: CircularProgressIndicator()),
-              )
-            else if (_items.isEmpty)
-              const Padding(
-                padding: EdgeInsets.only(top: 80),
-                child: Center(child: Text('暂无插件')),
-              )
-            else
-              ...rows.map((row) {
-                final enabled = row['enabled'] == true;
-                final loaded = row['loaded'] == true;
-                final cat = _asStr(row['category']);
-                final pid = _asStr(row['plugin_id']);
-                final iid = _asStr(row['instance_id']).isEmpty ? 'default' : _asStr(row['instance_id']);
-                final key = '$cat/$pid/$iid';
-                return Container(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: const Color(0xFFE5EAF2)),
-                  ),
-                  child: Column(
-                    children: [
-                      ListTile(
-                        title: Text(
-                          _asStr(row['name']).isEmpty ? _asStr(row['plugin_id']) : _asStr(row['name']),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        subtitle: Text(
-                          '分类:$cat 版本:${_asStr(row['version'])}\n实例:$iid 加载:${loaded ? '是' : '否'}',
-                        ),
-                        isThreeLine: true,
-                        trailing: Switch.adaptive(
-                          value: enabled,
-                          onChanged: _busyKey == key ? null : (v) => _toggle(row, v),
-                        ),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-                        child: Row(
-                          children: [
-                            if (cat != 'automation') ...[
-                              OutlinedButton(
-                                onPressed: () => _openConfig(row),
-                                child: const Text('配置'),
-                              ),
-                              const SizedBox(width: 8),
-                            ],
-                            if (cat == 'sms' || cat == 'kyc') ...[
-                              OutlinedButton(
-                                onPressed: () => _addInstance(row),
-                                child: const Text('新增实例'),
-                              ),
-                              const SizedBox(width: 8),
-                            ],
-                            TextButton(
-                              onPressed: () => _deleteInstance(row),
-                              child: const Text('卸载', style: TextStyle(color: Color(0xFFD32F2F))),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                );
-              }),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -464,11 +909,11 @@ class _DebugCenterScreenState extends State<DebugCenterScreen> {
   String _error = '';
   bool _savingRetention = false;
   final _automationRetentionCtl = TextEditingController(text: '30');
-  final _auditRetentionCtl = TextEditingController(text: '30');
+  final _auditRetentionCtl = TextEditingController(text: '90');
   final _syncRetentionCtl = TextEditingController(text: '30');
-  final _taskRetentionCtl = TextEditingController(text: '30');
+  final _taskRetentionCtl = TextEditingController(text: '14');
   final _probeEventRetentionCtl = TextEditingController(text: '30');
-  final _probeSessionRetentionCtl = TextEditingController(text: '30');
+  final _probeSessionRetentionCtl = TextEditingController(text: '7');
 
   @override
   void dispose() {
@@ -482,8 +927,8 @@ class _DebugCenterScreenState extends State<DebugCenterScreen> {
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void initState() {
+    super.initState();
     _load();
   }
 
@@ -506,11 +951,11 @@ class _DebugCenterScreenState extends State<DebugCenterScreen> {
         _enabled = res[0]['enabled'] == true;
         _logs = _asMap(res[1]);
         _automationRetentionCtl.text = '${_toInt(map['automation_log_retention_days'], 30)}';
-        _auditRetentionCtl.text = '${_toInt(map['audit_log_retention_days'], 30)}';
-        _syncRetentionCtl.text = '${_toInt(map['sync_log_retention_days'], 30)}';
-        _taskRetentionCtl.text = '${_toInt(map['task_run_log_retention_days'], 30)}';
-        _probeEventRetentionCtl.text = '${_toInt(map['probe_event_retention_days'], 30)}';
-        _probeSessionRetentionCtl.text = '${_toInt(map['probe_session_retention_days'], 30)}';
+        _auditRetentionCtl.text = '${_toInt(map['audit_log_retention_days'], 90)}';
+        _syncRetentionCtl.text = '${_toInt(map['integration_sync_log_retention_days'], 30)}';
+        _taskRetentionCtl.text = '${_toInt(map['scheduled_task_run_retention_days'], 14)}';
+        _probeEventRetentionCtl.text = '${_toInt(map['probe_status_event_retention_days'], 30)}';
+        _probeSessionRetentionCtl.text = '${_toInt(map['probe_log_session_retention_days'], 7)}';
       });
     } catch (e) {
       if (!mounted) return;
@@ -535,18 +980,27 @@ class _DebugCenterScreenState extends State<DebugCenterScreen> {
   Future<void> _saveRetention() async {
     final client = context.read<AppState>().apiClient;
     if (client == null) return;
+    for (final field in [_automationRetentionCtl,_auditRetentionCtl,_syncRetentionCtl,_taskRetentionCtl,_probeEventRetentionCtl,_probeSessionRetentionCtl]) {
+      final n=int.tryParse(field.text.trim());
+      if (n==null || n<1 || n>3650) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('保留时间应为 1 到 3650 天的整数')));
+        return;
+      }
+    }
     setState(() => _savingRetention = true);
     try {
       await _saveSettingsItems(client, [
         ('automation_log_retention_days', '${_toInt(_automationRetentionCtl.text, 30)}'),
-        ('audit_log_retention_days', '${_toInt(_auditRetentionCtl.text, 30)}'),
-        ('sync_log_retention_days', '${_toInt(_syncRetentionCtl.text, 30)}'),
-        ('task_run_log_retention_days', '${_toInt(_taskRetentionCtl.text, 30)}'),
-        ('probe_event_retention_days', '${_toInt(_probeEventRetentionCtl.text, 30)}'),
-        ('probe_session_retention_days', '${_toInt(_probeSessionRetentionCtl.text, 30)}'),
+        ('audit_log_retention_days', '${_toInt(_auditRetentionCtl.text, 90)}'),
+        ('integration_sync_log_retention_days', '${_toInt(_syncRetentionCtl.text, 30)}'),
+        ('scheduled_task_run_retention_days', '${_toInt(_taskRetentionCtl.text, 14)}'),
+        ('probe_status_event_retention_days', '${_toInt(_probeEventRetentionCtl.text, 30)}'),
+        ('probe_log_session_retention_days', '${_toInt(_probeSessionRetentionCtl.text, 7)}'),
       ]);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('日志保留策略已保存')));
+    } catch (_) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('保存失败，请核对主控连接及设置权限')));
     } finally {
       if (mounted) setState(() => _savingRetention = false);
     }
@@ -740,7 +1194,7 @@ class _DebugCenterScreenState extends State<DebugCenterScreen> {
             Container(
               decoration: BoxDecoration(
                 color: Colors.white,
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(3),
                 border: Border.all(color: const Color(0xFFE5EAF2)),
               ),
               child: SwitchListTile(
@@ -754,14 +1208,16 @@ class _DebugCenterScreenState extends State<DebugCenterScreen> {
             Container(
               decoration: BoxDecoration(
                 color: Colors.white,
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(3),
                 border: Border.all(color: const Color(0xFFE5EAF2)),
               ),
               padding: const EdgeInsets.all(12),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text('日志保留策略(天)', style: TextStyle(fontWeight: FontWeight.w700)),
+                  const Text('日志保留策略（天）', style: TextStyle(fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 8),
+                  const Text('新版主控默认每天 03:30 清理过期记录。高频写入时，审计日志约保留 20,000 条，其他各类约 8,192 条。请求、响应和审计详情各限 4 KiB。订单和资金流水不参与清理。', style:caption),
                   const SizedBox(height: 8),
                   Row(
                     children: [
@@ -786,7 +1242,7 @@ class _DebugCenterScreenState extends State<DebugCenterScreen> {
                   Align(
                     alignment: Alignment.centerRight,
                     child: FilledButton(
-                      onPressed: _savingRetention ? null : _saveRetention,
+                      onPressed: _loading || _error.isNotEmpty || _savingRetention ? null : _saveRetention,
                       child: Text(_savingRetention ? '保存中...' : '保存策略'),
                     ),
                   ),
@@ -808,7 +1264,7 @@ class _DebugCenterScreenState extends State<DebugCenterScreen> {
       margin: const EdgeInsets.only(bottom: 8),
       decoration: BoxDecoration(
         color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(3),
         border: Border.all(color: const Color(0xFFE5EAF2)),
       ),
       child: ListTile(
@@ -845,8 +1301,8 @@ class _RealnameConfigScreenState extends State<RealnameConfigScreen> {
   List<Map<String, dynamic>> _providers = [];
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void initState() {
+    super.initState();
     _load();
   }
 
@@ -897,7 +1353,7 @@ class _RealnameConfigScreenState extends State<RealnameConfigScreen> {
     return Scaffold(
       appBar: AppBar(
         title: const Text('实名设置'),
-        actions: [TextButton(onPressed: _loading ? null : _save, child: const Text('保存'))],
+        actions: [_SaveAction(onSave: _loading ? null : _save)],
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
@@ -1001,8 +1457,8 @@ class _SmsSettingsScreenState extends State<SmsSettingsScreen> {
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void initState() {
+    super.initState();
     _load();
   }
 
@@ -1149,7 +1605,7 @@ class _SmsSettingsScreenState extends State<SmsSettingsScreen> {
         title: const Text('短信设置'),
         actions: [
           IconButton(onPressed: _loading ? null : _load, icon: const Icon(Icons.refresh)),
-          TextButton(onPressed: _loading ? null : _saveConfig, child: const Text('保存')),
+          _SaveAction(onSave: _loading ? null : _saveConfig),
         ],
       ),
       body: ListView(
@@ -1220,7 +1676,7 @@ class _SmsSettingsScreenState extends State<SmsSettingsScreen> {
                 margin: const EdgeInsets.only(bottom: 8),
                 decoration: BoxDecoration(
                   color: Colors.white,
-                  borderRadius: BorderRadius.circular(12),
+                  borderRadius: BorderRadius.circular(3),
                   border: Border.all(color: const Color(0xFFE5EAF2)),
                 ),
                 child: ListTile(
@@ -1290,8 +1746,8 @@ class _SiteSettingsScreenState extends State<SiteSettingsScreen> {
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void initState() {
+    super.initState();
     _load();
   }
 
@@ -1357,47 +1813,55 @@ class _SiteSettingsScreenState extends State<SiteSettingsScreen> {
         title: const Text('站点设置'),
         actions: [
           IconButton(onPressed: _loading ? null : _load, icon: const Icon(Icons.refresh)),
-          TextButton(onPressed: _loading ? null : _save, child: const Text('保存')),
+          _SaveAction(onSave: _loading ? null : _save),
         ],
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
         children: [
-          TextField(controller: _name, decoration: const InputDecoration(labelText: '站点名称')),
-          const SizedBox(height: 8),
-          TextField(controller: _url, decoration: const InputDecoration(labelText: '站点 URL')),
-          const SizedBox(height: 8),
-          TextField(controller: _logo, decoration: const InputDecoration(labelText: 'Logo URL')),
-          const SizedBox(height: 8),
-          TextField(controller: _favicon, decoration: const InputDecoration(labelText: 'Favicon URL')),
-          const SizedBox(height: 8),
-          TextField(controller: _desc, maxLines: 3, decoration: const InputDecoration(labelText: '站点描述')),
-          const SizedBox(height: 8),
-          TextField(controller: _keywords, decoration: const InputDecoration(labelText: '关键词')),
-          const SizedBox(height: 8),
-          TextField(controller: _company, decoration: const InputDecoration(labelText: '公司名称')),
-          const SizedBox(height: 8),
-          TextField(controller: _contactPhone, decoration: const InputDecoration(labelText: '联系电话')),
-          const SizedBox(height: 8),
-          TextField(controller: _contactEmail, decoration: const InputDecoration(labelText: '联系邮箱')),
-          const SizedBox(height: 8),
-          TextField(controller: _contactQq, decoration: const InputDecoration(labelText: 'QQ 号码')),
-          const SizedBox(height: 8),
-          TextField(controller: _wechatQrcode, decoration: const InputDecoration(labelText: '微信二维码 URL')),
-          const SizedBox(height: 8),
-          TextField(controller: _icp, decoration: const InputDecoration(labelText: 'ICP备案号')),
-          const SizedBox(height: 8),
-          TextField(controller: _psbe, decoration: const InputDecoration(labelText: '公安备案号')),
-          const SizedBox(height: 8),
-          SwitchListTile(
-            value: _maintenanceMode,
-            onChanged: (v) => setState(() => _maintenanceMode = v),
-            title: const Text('维护模式'),
-          ),
-          const SizedBox(height: 8),
-          TextField(controller: _maintenanceMessage, maxLines: 2, decoration: const InputDecoration(labelText: '维护提示信息')),
-          const SizedBox(height: 8),
-          TextField(controller: _stats, maxLines: 3, decoration: const InputDecoration(labelText: '统计代码')),
+          Panel(title: '站点信息', child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            TextField(controller: _name, decoration: const InputDecoration(labelText: '站点名称')),
+            const SizedBox(height: 14),
+            TextField(controller: _url, decoration: const InputDecoration(labelText: '站点 URL')),
+            const SizedBox(height: 14),
+            TextField(controller: _logo, decoration: const InputDecoration(labelText: 'Logo URL')),
+            const SizedBox(height: 14),
+            TextField(controller: _favicon, decoration: const InputDecoration(labelText: 'Favicon URL')),
+            const SizedBox(height: 14),
+            TextField(controller: _desc, maxLines: 3, decoration: const InputDecoration(labelText: '站点描述')),
+            const SizedBox(height: 14),
+            TextField(controller: _keywords, decoration: const InputDecoration(labelText: '关键词')),
+          ])),
+          const SizedBox(height: 12),
+          Panel(title: '联系方式', child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            TextField(controller: _company, decoration: const InputDecoration(labelText: '公司名称')),
+            const SizedBox(height: 14),
+            TextField(controller: _contactPhone, decoration: const InputDecoration(labelText: '联系电话')),
+            const SizedBox(height: 14),
+            TextField(controller: _contactEmail, decoration: const InputDecoration(labelText: '联系邮箱')),
+            const SizedBox(height: 14),
+            TextField(controller: _contactQq, decoration: const InputDecoration(labelText: 'QQ 号码')),
+            const SizedBox(height: 14),
+            TextField(controller: _wechatQrcode, decoration: const InputDecoration(labelText: '微信二维码 URL')),
+          ])),
+          const SizedBox(height: 12),
+          Panel(title: '备案信息', child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            TextField(controller: _icp, decoration: const InputDecoration(labelText: 'ICP备案号')),
+            const SizedBox(height: 14),
+            TextField(controller: _psbe, decoration: const InputDecoration(labelText: '公安备案号')),
+          ])),
+          const SizedBox(height: 12),
+          Panel(title: '维护与统计', child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            SwitchListTile(
+              value: _maintenanceMode,
+              onChanged: (v) => setState(() => _maintenanceMode = v),
+              title: const Text('维护模式'),
+            ),
+            const SizedBox(height: 14),
+            TextField(controller: _maintenanceMessage, maxLines: 2, decoration: const InputDecoration(labelText: '维护提示信息')),
+            const SizedBox(height: 14),
+            TextField(controller: _stats, maxLines: 3, decoration: const InputDecoration(labelText: '统计代码')),
+          ])),
         ],
       ),
     );
@@ -1467,8 +1931,8 @@ class _AuthSettingsScreenState extends State<AuthSettingsScreen> {
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void initState() {
+    super.initState();
     _load();
   }
 
@@ -1601,162 +2065,172 @@ class _AuthSettingsScreenState extends State<AuthSettingsScreen> {
         title: const Text('注册设置'),
         actions: [
           IconButton(onPressed: _loading ? null : _load, icon: const Icon(Icons.refresh)),
-          TextButton(onPressed: _loading ? null : _save, child: const Text('保存')),
+          _SaveAction(onSave: _loading ? null : _save),
         ],
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
         children: [
-          SwitchListTile(value: registerEnabled, onChanged: (v) => setState(() => registerEnabled = v), title: const Text('开启注册')),
-          const Align(alignment: Alignment.centerLeft, child: Text('必填字段', style: TextStyle(fontWeight: FontWeight.w700))),
-          const SizedBox(height: 6),
-          Wrap(spacing: 8, children: [
-            FilterChip(label: const Text('用户名'), selected: true, onSelected: null),
-            FilterChip(label: const Text('密码'), selected: true, onSelected: null),
-            FilterChip(
-              label: const Text('手机号'),
-              selected: requiredSet.contains('phone'),
-              onSelected: (v) => _toggleCsvValue(requiredFieldsCtl, 'phone', v),
-            ),
-            FilterChip(
-              label: const Text('QQ'),
-              selected: requiredSet.contains('qq'),
-              onSelected: (v) => _toggleCsvValue(requiredFieldsCtl, 'qq', v),
-            ),
-          ]),
-          const SizedBox(height: 8),
-          SwitchListTile(value: registerEmailRequired, onChanged: (v) => setState(() => registerEmailRequired = v), title: const Text('邮箱必填')),
-          const SizedBox(height: 8),
-          TextField(controller: minLenCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '密码最小长度')),
-          const SizedBox(height: 6),
-          Wrap(spacing: 8, children: [
-            FilterChip(label: const Text('大写'), selected: passwordUpper, onSelected: (v) => setState(() => passwordUpper = v)),
-            FilterChip(label: const Text('小写'), selected: passwordLower, onSelected: (v) => setState(() => passwordLower = v)),
-            FilterChip(label: const Text('数字'), selected: passwordNumber, onSelected: (v) => setState(() => passwordNumber = v)),
-            FilterChip(label: const Text('符号'), selected: passwordSymbol, onSelected: (v) => setState(() => passwordSymbol = v)),
-          ]),
-          const SizedBox(height: 8),
-          const Align(alignment: Alignment.centerLeft, child: Text('注册验证渠道', style: TextStyle(fontWeight: FontWeight.w700))),
-          const SizedBox(height: 6),
-          Wrap(spacing: 8, children: [
-            FilterChip(
-              label: const Text('邮箱'),
-              selected: verifyChannelsSet.contains('email'),
-              onSelected: (v) => _toggleCsvValue(verifyChannelsCtl, 'email', v),
-            ),
-            FilterChip(
-              label: const Text('短信'),
-              selected: verifyChannelsSet.contains('sms'),
-              onSelected: (v) => _toggleCsvValue(verifyChannelsCtl, 'sms', v),
-            ),
-          ]),
-          const SizedBox(height: 8),
-          TextField(controller: verifyTtlCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '注册验证码有效期(秒)')),
-          const SizedBox(height: 8),
-          SwitchListTile(value: loginRateLimitEnabled, onChanged: (v) => setState(() => loginRateLimitEnabled = v), title: const Text('启用登录频率限制')),
-          Row(children: [
-            Expanded(child: TextField(controller: rateWindowCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '窗口秒数'))),
-            const SizedBox(width: 8),
-            Expanded(child: TextField(controller: rateMaxCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '最大次数'))),
-          ]),
-          const SizedBox(height: 8),
-          SwitchListTile(value: loginNotifyEnabled, onChanged: (v) => setState(() => loginNotifyEnabled = v), title: const Text('登录提醒开关')),
-          Row(children: [
-            Expanded(child: SwitchListTile(value: loginNotifyFirst, onChanged: (v) => setState(() => loginNotifyFirst = v), title: const Text('首次登录'))),
-            Expanded(child: SwitchListTile(value: loginNotifyIp, onChanged: (v) => setState(() => loginNotifyIp = v), title: const Text('IP变化'))),
-          ]),
-          const Align(alignment: Alignment.centerLeft, child: Text('登录提醒渠道', style: TextStyle(fontWeight: FontWeight.w700))),
-          const SizedBox(height: 6),
-          Wrap(spacing: 8, children: [
-            FilterChip(
-              label: const Text('邮箱'),
-              selected: loginNotifyChannelsSet.contains('email'),
-              onSelected: (v) => _toggleCsvValue(loginNotifyChannelsCtl, 'email', v),
-            ),
-            FilterChip(
-              label: const Text('短信'),
-              selected: loginNotifyChannelsSet.contains('sms'),
-              onSelected: (v) => _toggleCsvValue(loginNotifyChannelsCtl, 'sms', v),
-            ),
-          ]),
-          const SizedBox(height: 8),
-          SwitchListTile(value: passwordResetEnabled, onChanged: (v) => setState(() => passwordResetEnabled = v), title: const Text('找回密码开关')),
-          const Align(alignment: Alignment.centerLeft, child: Text('找回密码渠道', style: TextStyle(fontWeight: FontWeight.w700))),
-          const SizedBox(height: 6),
-          Wrap(spacing: 8, children: [
-            FilterChip(
-              label: const Text('邮箱'),
-              selected: pwdResetChannelsSet.contains('email'),
-              onSelected: (v) => _toggleCsvValue(pwdResetChannelsCtl, 'email', v),
-            ),
-            FilterChip(
-              label: const Text('短信'),
-              selected: pwdResetChannelsSet.contains('sms'),
-              onSelected: (v) => _toggleCsvValue(pwdResetChannelsCtl, 'sms', v),
-            ),
-          ]),
-          const SizedBox(height: 8),
-          TextField(controller: pwdResetTtlCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '找回验证码有效期(秒)')),
-          const SizedBox(height: 8),
-          SwitchListTile(value: authEmailBindEnabled, onChanged: (v) => setState(() => authEmailBindEnabled = v), title: const Text('邮箱绑定功能')),
-          SwitchListTile(value: authPhoneBindEnabled, onChanged: (v) => setState(() => authPhoneBindEnabled = v), title: const Text('手机号绑定功能')),
-          SwitchListTile(
-            value: authContactChangeNotifyOldEnabled,
-            onChanged: (v) => setState(() => authContactChangeNotifyOldEnabled = v),
-            title: const Text('换绑后通知旧联系方式'),
-          ),
-          TextField(controller: bindTtlCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '绑定验证码有效期(秒)')),
-          const SizedBox(height: 8),
-          SwitchListTile(
-            value: authBindRequirePasswordWhenNo2fa,
-            onChanged: (v) => setState(() => authBindRequirePasswordWhenNo2fa = v),
-            title: const Text('未开2FA时首次绑定需密码'),
-          ),
-          SwitchListTile(
-            value: authRebindRequirePasswordWhenNo2fa,
-            onChanged: (v) => setState(() => authRebindRequirePasswordWhenNo2fa = v),
-            title: const Text('未开2FA时换绑需密码'),
-          ),
-          const SizedBox(height: 8),
-          Row(children: [
-            Expanded(child: TextField(controller: smsLenCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '短信码长度'))),
-            const SizedBox(width: 8),
-            Expanded(
-              child: DropdownButtonFormField<String>(
-                value: smsComplexCtl.text.isEmpty ? 'digits' : smsComplexCtl.text,
-                decoration: const InputDecoration(labelText: '短信复杂度'),
-                items: const [
-                  DropdownMenuItem(value: 'digits', child: Text('纯数字')),
-                  DropdownMenuItem(value: 'letters', child: Text('纯字母(大写)')),
-                  DropdownMenuItem(value: 'alnum', child: Text('字母+数字')),
-                ],
-                onChanged: (v) => setState(() => smsComplexCtl.text = v ?? 'digits'),
+          Panel(title: '注册规则', child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            SwitchListTile(value: registerEnabled, onChanged: (v) => setState(() => registerEnabled = v), title: const Text('开启注册')),
+            const Align(alignment: Alignment.centerLeft, child: Text('必填字段', style: TextStyle(fontWeight: FontWeight.w700))),
+            const SizedBox(height: 6),
+            Wrap(spacing: 8, children: [
+              FilterChip(label: const Text('用户名'), selected: true, onSelected: null),
+              FilterChip(label: const Text('密码'), selected: true, onSelected: null),
+              FilterChip(
+                label: const Text('手机号'),
+                selected: requiredSet.contains('phone'),
+                onSelected: (v) => _toggleCsvValue(requiredFieldsCtl, 'phone', v),
               ),
-            ),
-          ]),
-          const SizedBox(height: 8),
-          Row(children: [
-            Expanded(child: TextField(controller: emailLenCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '邮箱码长度'))),
-            const SizedBox(width: 8),
-            Expanded(
-              child: DropdownButtonFormField<String>(
-                value: emailComplexCtl.text.isEmpty ? 'alnum' : emailComplexCtl.text,
-                decoration: const InputDecoration(labelText: '邮箱复杂度'),
-                items: const [
-                  DropdownMenuItem(value: 'digits', child: Text('纯数字')),
-                  DropdownMenuItem(value: 'letters', child: Text('纯字母(大写)')),
-                  DropdownMenuItem(value: 'alnum', child: Text('字母+数字')),
-                ],
-                onChanged: (v) => setState(() => emailComplexCtl.text = v ?? 'alnum'),
+              FilterChip(
+                label: const Text('QQ'),
+                selected: requiredSet.contains('qq'),
+                onSelected: (v) => _toggleCsvValue(requiredFieldsCtl, 'qq', v),
               ),
+            ]),
+            const SizedBox(height: 14),
+            SwitchListTile(value: registerEmailRequired, onChanged: (v) => setState(() => registerEmailRequired = v), title: const Text('邮箱必填')),
+            const SizedBox(height: 14),
+            TextField(controller: minLenCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '密码最小长度')),
+            const SizedBox(height: 6),
+            Wrap(spacing: 8, children: [
+              FilterChip(label: const Text('大写'), selected: passwordUpper, onSelected: (v) => setState(() => passwordUpper = v)),
+              FilterChip(label: const Text('小写'), selected: passwordLower, onSelected: (v) => setState(() => passwordLower = v)),
+              FilterChip(label: const Text('数字'), selected: passwordNumber, onSelected: (v) => setState(() => passwordNumber = v)),
+              FilterChip(label: const Text('符号'), selected: passwordSymbol, onSelected: (v) => setState(() => passwordSymbol = v)),
+            ]),
+            const SizedBox(height: 14),
+            const Align(alignment: Alignment.centerLeft, child: Text('注册验证渠道', style: TextStyle(fontWeight: FontWeight.w700))),
+            const SizedBox(height: 6),
+            Wrap(spacing: 8, children: [
+              FilterChip(
+                label: const Text('邮箱'),
+                selected: verifyChannelsSet.contains('email'),
+                onSelected: (v) => _toggleCsvValue(verifyChannelsCtl, 'email', v),
+              ),
+              FilterChip(
+                label: const Text('短信'),
+                selected: verifyChannelsSet.contains('sms'),
+                onSelected: (v) => _toggleCsvValue(verifyChannelsCtl, 'sms', v),
+              ),
+            ]),
+            const SizedBox(height: 14),
+            TextField(controller: verifyTtlCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '注册验证码有效期(秒)')),
+          ])),
+          const SizedBox(height: 12),
+          Panel(title: '登录安全', child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            SwitchListTile(value: loginRateLimitEnabled, onChanged: (v) => setState(() => loginRateLimitEnabled = v), title: const Text('启用登录频率限制')),
+            Row(children: [
+              Expanded(child: TextField(controller: rateWindowCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '窗口秒数'))),
+              const SizedBox(width: 8),
+              Expanded(child: TextField(controller: rateMaxCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '最大次数'))),
+            ]),
+          ])),
+          const SizedBox(height: 12),
+          Panel(title: '登录通知', child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            SwitchListTile(value: loginNotifyEnabled, onChanged: (v) => setState(() => loginNotifyEnabled = v), title: const Text('登录提醒开关')),
+            Row(children: [
+              Expanded(child: SwitchListTile(value: loginNotifyFirst, onChanged: (v) => setState(() => loginNotifyFirst = v), title: const Text('首次登录'))),
+              Expanded(child: SwitchListTile(value: loginNotifyIp, onChanged: (v) => setState(() => loginNotifyIp = v), title: const Text('IP变化'))),
+            ]),
+            const Align(alignment: Alignment.centerLeft, child: Text('登录提醒渠道', style: TextStyle(fontWeight: FontWeight.w700))),
+            const SizedBox(height: 6),
+            Wrap(spacing: 8, children: [
+              FilterChip(
+                label: const Text('邮箱'),
+                selected: loginNotifyChannelsSet.contains('email'),
+                onSelected: (v) => _toggleCsvValue(loginNotifyChannelsCtl, 'email', v),
+              ),
+              FilterChip(
+                label: const Text('短信'),
+                selected: loginNotifyChannelsSet.contains('sms'),
+                onSelected: (v) => _toggleCsvValue(loginNotifyChannelsCtl, 'sms', v),
+              ),
+            ]),
+          ])),
+          const SizedBox(height: 12),
+          Panel(title: '找回密码', child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            SwitchListTile(value: passwordResetEnabled, onChanged: (v) => setState(() => passwordResetEnabled = v), title: const Text('找回密码开关')),
+            const Align(alignment: Alignment.centerLeft, child: Text('找回密码渠道', style: TextStyle(fontWeight: FontWeight.w700))),
+            const SizedBox(height: 6),
+            Wrap(spacing: 8, children: [
+              FilterChip(
+                label: const Text('邮箱'),
+                selected: pwdResetChannelsSet.contains('email'),
+                onSelected: (v) => _toggleCsvValue(pwdResetChannelsCtl, 'email', v),
+              ),
+              FilterChip(
+                label: const Text('短信'),
+                selected: pwdResetChannelsSet.contains('sms'),
+                onSelected: (v) => _toggleCsvValue(pwdResetChannelsCtl, 'sms', v),
+              ),
+            ]),
+            const SizedBox(height: 14),
+            TextField(controller: pwdResetTtlCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '找回验证码有效期(秒)')),
+          ])),
+          const SizedBox(height: 12),
+          Panel(title: '绑定与二次验证', child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            SwitchListTile(value: authEmailBindEnabled, onChanged: (v) => setState(() => authEmailBindEnabled = v), title: const Text('邮箱绑定功能')),
+            SwitchListTile(value: authPhoneBindEnabled, onChanged: (v) => setState(() => authPhoneBindEnabled = v), title: const Text('手机号绑定功能')),
+            SwitchListTile(
+              value: authContactChangeNotifyOldEnabled,
+              onChanged: (v) => setState(() => authContactChangeNotifyOldEnabled = v),
+              title: const Text('换绑后通知旧联系方式'),
             ),
-          ]),
-          const SizedBox(height: 8),
-          SwitchListTile(value: auth2faEnabled, onChanged: (v) => setState(() => auth2faEnabled = v), title: const Text('2FA 总开关')),
-          Row(children: [
-            Expanded(child: SwitchListTile(value: auth2faBindEnabled, onChanged: (v) => setState(() => auth2faBindEnabled = v), title: const Text('2FA 绑定'))),
-            Expanded(child: SwitchListTile(value: auth2faRebindEnabled, onChanged: (v) => setState(() => auth2faRebindEnabled = v), title: const Text('2FA 换绑'))),
-          ]),
+            TextField(controller: bindTtlCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '绑定验证码有效期(秒)')),
+            const SizedBox(height: 14),
+            SwitchListTile(
+              value: authBindRequirePasswordWhenNo2fa,
+              onChanged: (v) => setState(() => authBindRequirePasswordWhenNo2fa = v),
+              title: const Text('未开2FA时首次绑定需密码'),
+            ),
+            SwitchListTile(
+              value: authRebindRequirePasswordWhenNo2fa,
+              onChanged: (v) => setState(() => authRebindRequirePasswordWhenNo2fa = v),
+              title: const Text('未开2FA时换绑需密码'),
+            ),
+            const SizedBox(height: 14),
+            Row(children: [
+              Expanded(child: TextField(controller: smsLenCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '短信码长度'))),
+              const SizedBox(width: 8),
+              Expanded(
+                child: DropdownButtonFormField<String>(
+                  value: smsComplexCtl.text.isEmpty ? 'digits' : smsComplexCtl.text,
+                  decoration: const InputDecoration(labelText: '短信复杂度'),
+                  items: const [
+                    DropdownMenuItem(value: 'digits', child: Text('纯数字')),
+                    DropdownMenuItem(value: 'letters', child: Text('纯字母(大写)')),
+                    DropdownMenuItem(value: 'alnum', child: Text('字母+数字')),
+                  ],
+                  onChanged: (v) => setState(() => smsComplexCtl.text = v ?? 'digits'),
+                ),
+              ),
+            ]),
+            const SizedBox(height: 14),
+            Row(children: [
+              Expanded(child: TextField(controller: emailLenCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '邮箱码长度'))),
+              const SizedBox(width: 8),
+              Expanded(
+                child: DropdownButtonFormField<String>(
+                  value: emailComplexCtl.text.isEmpty ? 'alnum' : emailComplexCtl.text,
+                  decoration: const InputDecoration(labelText: '邮箱复杂度'),
+                  items: const [
+                    DropdownMenuItem(value: 'digits', child: Text('纯数字')),
+                    DropdownMenuItem(value: 'letters', child: Text('纯字母(大写)')),
+                    DropdownMenuItem(value: 'alnum', child: Text('字母+数字')),
+                  ],
+                  onChanged: (v) => setState(() => emailComplexCtl.text = v ?? 'alnum'),
+                ),
+              ),
+            ]),
+            const SizedBox(height: 14),
+            SwitchListTile(value: auth2faEnabled, onChanged: (v) => setState(() => auth2faEnabled = v), title: const Text('2FA 总开关')),
+            Row(children: [
+              Expanded(child: SwitchListTile(value: auth2faBindEnabled, onChanged: (v) => setState(() => auth2faBindEnabled = v), title: const Text('2FA 绑定'))),
+              Expanded(child: SwitchListTile(value: auth2faRebindEnabled, onChanged: (v) => setState(() => auth2faRebindEnabled = v), title: const Text('2FA 换绑'))),
+            ]),
+          ])),
         ],
       ),
     );
@@ -1792,8 +2266,8 @@ class _CaptchaSettingsScreenState extends State<CaptchaSettingsScreen> {
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void initState() {
+    super.initState();
     _load();
   }
 
@@ -1842,36 +2316,38 @@ class _CaptchaSettingsScreenState extends State<CaptchaSettingsScreen> {
         title: const Text('验证码设置'),
         actions: [
           IconButton(onPressed: _loading ? null : _load, icon: const Icon(Icons.refresh)),
-          TextButton(onPressed: _loading ? null : _save, child: const Text('保存')),
+          _SaveAction(onSave: _loading ? null : _save),
         ],
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
         children: [
-          SwitchListTile(value: registerEnabled, onChanged: (v) => setState(() => registerEnabled = v), title: const Text('注册启用验证码')),
-          SwitchListTile(value: loginEnabled, onChanged: (v) => setState(() => loginEnabled = v), title: const Text('登录启用验证码')),
-          const SizedBox(height: 8),
-          DropdownButtonFormField<String>(
-            value: provider,
-            decoration: const InputDecoration(labelText: '验证码方案'),
-            items: const [
-              DropdownMenuItem(value: 'image', child: Text('图形验证码')),
-              DropdownMenuItem(value: 'geetest', child: Text('极验 GeeTest')),
-            ],
-            onChanged: (v) => setState(() => provider = v ?? 'image'),
-          ),
-          const SizedBox(height: 8),
-          Row(children: [
-            Expanded(child: TextField(controller: lenCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '图形码长度'))),
-            const SizedBox(width: 8),
-            Expanded(child: TextField(controller: complexityCtl, decoration: const InputDecoration(labelText: '图形码复杂度'))),
-          ]),
-          const SizedBox(height: 8),
-          TextField(controller: geeIdCtl, decoration: const InputDecoration(labelText: 'GeeTest Captcha ID')),
-          const SizedBox(height: 8),
-          TextField(controller: geeKeyCtl, decoration: const InputDecoration(labelText: 'GeeTest Captcha Key')),
-          const SizedBox(height: 8),
-          TextField(controller: geeApiCtl, decoration: const InputDecoration(labelText: 'GeeTest API Server')),
+          Panel(title: '验证码策略', child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            SwitchListTile(value: registerEnabled, onChanged: (v) => setState(() => registerEnabled = v), title: const Text('注册启用验证码')),
+            SwitchListTile(value: loginEnabled, onChanged: (v) => setState(() => loginEnabled = v), title: const Text('登录启用验证码')),
+            const SizedBox(height: 14),
+            DropdownButtonFormField<String>(
+              value: provider,
+              decoration: const InputDecoration(labelText: '验证码方案'),
+              items: const [
+                DropdownMenuItem(value: 'image', child: Text('图形验证码')),
+                DropdownMenuItem(value: 'geetest', child: Text('极验 GeeTest')),
+              ],
+              onChanged: (v) => setState(() => provider = v ?? 'image'),
+            ),
+            const SizedBox(height: 14),
+            Row(children: [
+              Expanded(child: TextField(controller: lenCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '图形码长度'))),
+              const SizedBox(width: 8),
+              Expanded(child: TextField(controller: complexityCtl, decoration: const InputDecoration(labelText: '图形码复杂度'))),
+            ]),
+            const SizedBox(height: 14),
+            TextField(controller: geeIdCtl, decoration: const InputDecoration(labelText: 'GeeTest Captcha ID')),
+            const SizedBox(height: 14),
+            TextField(controller: geeKeyCtl, decoration: const InputDecoration(labelText: 'GeeTest Captcha Key')),
+            const SizedBox(height: 14),
+            TextField(controller: geeApiCtl, decoration: const InputDecoration(labelText: 'GeeTest API Server')),
+          ])),
         ],
       ),
     );
@@ -1907,8 +2383,8 @@ class _LifecycleSettingsScreenState extends State<LifecycleSettingsScreen> {
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void initState() {
+    super.initState();
     _load();
   }
 
@@ -1956,27 +2432,30 @@ class _LifecycleSettingsScreenState extends State<LifecycleSettingsScreen> {
         title: const Text('生命周期设置'),
         actions: [
           IconButton(onPressed: _loading ? null : _load, icon: const Icon(Icons.refresh)),
-          TextButton(onPressed: _loading ? null : _save, child: const Text('保存')),
+          _SaveAction(onSave: _loading ? null : _save),
         ],
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
         children: [
-          const Text('到期提醒', style: TextStyle(fontWeight: FontWeight.w700)),
-          SwitchListTile(value: emailExpireEnabled, onChanged: (v) => setState(() => emailExpireEnabled = v), title: const Text('邮件提醒')),
-          TextField(controller: expireReminderDaysCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '提前提醒天数')),
+          Panel(title: '到期提醒', child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            SwitchListTile(value: emailExpireEnabled, onChanged: (v) => setState(() => emailExpireEnabled = v), title: const Text('邮件提醒')),
+            TextField(controller: expireReminderDaysCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '提前提醒天数')),
+          ])),
           const SizedBox(height: 12),
-          const Text('VPS 到期删除策略', style: TextStyle(fontWeight: FontWeight.w700)),
-          SwitchListTile(value: autoDeleteEnabled, onChanged: (v) => setState(() => autoDeleteEnabled = v), title: const Text('自动删除')),
-          TextField(controller: autoDeleteDaysCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '到期后自动删除天数')),
+          Panel(title: '实例到期删除策略', child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            SwitchListTile(value: autoDeleteEnabled, onChanged: (v) => setState(() => autoDeleteEnabled = v), title: const Text('自动删除')),
+            TextField(controller: autoDeleteDaysCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '到期后自动删除天数')),
+          ])),
           const SizedBox(height: 12),
-          const Text('紧急续费', style: TextStyle(fontWeight: FontWeight.w700)),
-          SwitchListTile(value: emergencyRenewEnabled, onChanged: (v) => setState(() => emergencyRenewEnabled = v), title: const Text('允许紧急续费')),
-          TextField(controller: renewWindowDaysCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '续费窗口天数')),
-          const SizedBox(height: 8),
-          TextField(controller: renewDaysCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '每次续费延长天数')),
-          const SizedBox(height: 8),
-          TextField(controller: renewIntervalHoursCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '续费间隔(小时)')),
+          Panel(title: '紧急续费', child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            SwitchListTile(value: emergencyRenewEnabled, onChanged: (v) => setState(() => emergencyRenewEnabled = v), title: const Text('允许紧急续费')),
+            TextField(controller: renewWindowDaysCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '续费窗口天数')),
+            const SizedBox(height: 14),
+            TextField(controller: renewDaysCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '每次续费延长天数')),
+            const SizedBox(height: 14),
+            TextField(controller: renewIntervalHoursCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '续费间隔(小时)')),
+          ])),
         ],
       ),
     );
@@ -1997,8 +2476,8 @@ class _AdminSettingsAdvancedScreenState extends State<AdminSettingsAdvancedScree
   String _keyword = '';
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void initState() {
+    super.initState();
     _load();
   }
 
@@ -2175,23 +2654,16 @@ class _AdminSettingsAdvancedScreenState extends State<AdminSettingsAdvancedScree
                 return hay.contains(kw);
               }).map((row) {
                 final active = _pickStr(row, const ['status', 'Status']) == 'active';
-                final qq = _pickStr(row, const ['qq', 'QQ']);
-                final avatar = qq.isEmpty ? '' : 'https://q1.qlogo.cn/g?b=qq&nk=$qq&s=100';
+
                 return Container(
                   margin: const EdgeInsets.only(bottom: 8),
                   decoration: BoxDecoration(
                     color: Colors.white,
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(3),
                     border: Border.all(color: const Color(0xFFE5EAF2)),
                   ),
                   child: ListTile(
-                    leading: CircleAvatar(
-                      backgroundColor: const Color(0xFFEFF6FF),
-                      foregroundImage: avatar.isEmpty ? null : NetworkImage(avatar),
-                      child: avatar.isEmpty
-                          ? Text(_pickStr(row, const ['username', 'Username']).isEmpty ? 'A' : _pickStr(row, const ['username', 'Username']).characters.first)
-                          : null,
-                    ),
+                    leading: AccountPhoto(url:userPhoto(context.read<AppState>().apiClient?.baseUrl??'',row), radius:22),
                     title: Text(_pickStr(row, const ['username', 'Username'])),
                     subtitle: Text('邮箱:${_pickStr(row, const ['email', 'Email'])}\n权限组:${_groupName(_pick(row, const ['permission_group_id', 'PermissionGroupID']))}'),
                     isThreeLine: true,
@@ -2202,14 +2674,14 @@ class _AdminSettingsAdvancedScreenState extends State<AdminSettingsAdvancedScree
                           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                           decoration: BoxDecoration(
                             color: active ? const Color(0xFFE8F5E9) : const Color(0xFFF1F5F9),
-                            borderRadius: BorderRadius.circular(999),
+                            borderRadius: BorderRadius.circular(3),
                           ),
                           child: Text(active ? '启用' : '禁用', style: const TextStyle(fontSize: 11)),
                         ),
                         const SizedBox(height: 3),
                         GestureDetector(
                           onTap: () => _toggleStatus(row),
-                          child: Text(active ? '禁用' : '启用', style: const TextStyle(fontSize: 12, color: Color(0xFF1E88E5))),
+                          child: Text(active ? '禁用' : '启用', style: const TextStyle(fontSize: 12, color: Color(0xFF0052D9))),
                         ),
                       ],
                     ),
@@ -2238,8 +2710,8 @@ class _PermissionGroupSettingsAdvancedScreenState extends State<PermissionGroupS
   String _keyword = '';
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void initState() {
+    super.initState();
     _load();
   }
 
@@ -2450,7 +2922,7 @@ class _PermissionGroupSettingsAdvancedScreenState extends State<PermissionGroupS
                   margin: const EdgeInsets.only(bottom: 8),
                   decoration: BoxDecoration(
                     color: Colors.white,
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(3),
                     border: Border.all(color: const Color(0xFFE5EAF2)),
                   ),
                   child: ListTile(
@@ -2487,8 +2959,8 @@ class _UserTierSettingsAdvancedScreenState extends State<UserTierSettingsAdvance
   List<Map<String, dynamic>> _packages = [];
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void initState() {
+    super.initState();
     _load();
   }
 
@@ -2541,7 +3013,7 @@ class _UserTierSettingsAdvancedScreenState extends State<UserTierSettingsAdvance
       client.getJson('/admin/api/v1/user-tiers/$gid/discount-rules'),
       client.getJson('/admin/api/v1/user-tiers/$gid/auto-rules'),
     ]);
-    if (!mounted) return;
+    if (!mounted || _selectedGroupId != gid) return;
     setState(() {
       _discountRules = (res[0]['items'] as List<dynamic>? ?? []).map(_asMap).toList();
       _autoRules = (res[1]['items'] as List<dynamic>? ?? []).map(_asMap).toList();
@@ -2681,6 +3153,7 @@ class _UserTierSettingsAdvancedScreenState extends State<UserTierSettingsAdvance
     final memCtl = TextEditingController(text: '${row == null ? 1000 : _pickInt(row, const ['add_mem_permille', 'AddMemPermille'], 1000)}');
     final diskCtl = TextEditingController(text: '${row == null ? 1000 : _pickInt(row, const ['add_disk_permille', 'AddDiskPermille'], 1000)}');
     final bwCtl = TextEditingController(text: '${row == null ? 1000 : _pickInt(row, const ['add_bw_permille', 'AddBwPermille'], 1000)}');
+    String? discountError;
     final action = await showDialog<String>(
       context: context,
       builder: (context) => StatefulBuilder(
@@ -2786,9 +3259,12 @@ class _UserTierSettingsAdvancedScreenState extends State<UserTierSettingsAdvance
                   ),
                 ],
                 const SizedBox(height: 8),
+                const Text('填 1000 减免 10%，填 0 不减免。', style: caption),
+                if (discountError!=null) Text(discountError!,style:const TextStyle(color:danger)),
+                const SizedBox(height: 8),
                 Row(
                   children: [
-                    Expanded(child: TextField(controller: discountCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '折扣（万分之）'))),
+                    Expanded(child: TextField(controller: discountCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '减免（万分之）'))),
                     const SizedBox(width: 8),
                     Expanded(child: TextField(controller: fixedCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '固定价格(分)'))),
                   ],
@@ -2815,7 +3291,16 @@ class _UserTierSettingsAdvancedScreenState extends State<UserTierSettingsAdvance
           actions: [
             if (ruleId != null) TextButton(onPressed: () => Navigator.pop(context, 'delete'), child: const Text('删除')),
             TextButton(onPressed: () => Navigator.pop(context, 'cancel'), child: const Text('取消')),
-            FilledButton(onPressed: () => Navigator.pop(context, 'save'), child: const Text('保存')),
+            FilledButton(onPressed: () {
+              for(final field in [discountCtl, coreCtl, memCtl, diskCtl, bwCtl]){
+                final n=int.tryParse(field.text.trim());
+                if(n==null || n<0 || n>10000){
+                  setModal(()=>discountError='减免请填写 0 到 10000 的整数');
+                  return;
+                }
+              }
+              Navigator.pop(context, 'save');
+            }, child: const Text('保存')),
           ],
         ),
       ),
@@ -3030,7 +3515,7 @@ class _UserTierSettingsAdvancedScreenState extends State<UserTierSettingsAdvance
                   margin: const EdgeInsets.only(bottom: 8),
                   decoration: BoxDecoration(
                     color: isSelected ? const Color(0xFFEFF6FF) : Colors.white,
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(3),
                     border: Border.all(color: const Color(0xFFE5EAF2)),
                   ),
                   child: ListTile(
@@ -3073,12 +3558,12 @@ class _UserTierSettingsAdvancedScreenState extends State<UserTierSettingsAdvance
                         margin: const EdgeInsets.only(bottom: 8),
                         decoration: BoxDecoration(
                           color: Colors.white,
-                          borderRadius: BorderRadius.circular(12),
+                          borderRadius: BorderRadius.circular(3),
                           border: Border.all(color: const Color(0xFFE5EAF2)),
                         ),
                         child: ListTile(
                           title: Text(_asStr(row['scope'])),
-                          subtitle: Text('减免:${_pickInt(row, const ['discount_permille', 'DiscountPermille'], 0) / 100}%  GT:${_pickInt(row, const ['goods_type_id', 'GoodsTypeID'], 0)} RG:${_pickInt(row, const ['region_id', 'RegionID'], 0)} PG:${_pickInt(row, const ['plan_group_id', 'PlanGroupID'], 0)} PKG:${_pickInt(row, const ['package_id', 'PackageID'], 0)}'),
+                          subtitle: Text('减免 ${_reduction(_pickInt(row, const ['discount_permille', 'DiscountPermille'], 0),100)}  GT:${_pickInt(row, const ['goods_type_id', 'GoodsTypeID'], 0)} RG:${_pickInt(row, const ['region_id', 'RegionID'], 0)} PG:${_pickInt(row, const ['plan_group_id', 'PlanGroupID'], 0)} PKG:${_pickInt(row, const ['package_id', 'PackageID'], 0)}'),
                           onTap: (selectedGroup['is_default'] == true || selectedGroup['IsDefault'] == true)
                               ? null
                               : () => _editDiscountRule(row: row),
@@ -3104,7 +3589,7 @@ class _UserTierSettingsAdvancedScreenState extends State<UserTierSettingsAdvance
                         margin: const EdgeInsets.only(bottom: 8),
                         decoration: BoxDecoration(
                           color: Colors.white,
-                          borderRadius: BorderRadius.circular(12),
+                          borderRadius: BorderRadius.circular(3),
                           border: Border.all(color: const Color(0xFFE5EAF2)),
                         ),
                         child: ListTile(
@@ -3124,6 +3609,11 @@ class _UserTierSettingsAdvancedScreenState extends State<UserTierSettingsAdvance
   }
 }
 
+String _reduction(int value,int scale) {
+  final percent=(value/scale).toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'),'');
+  return '$percent%';
+}
+
 class CouponSettingsAdvancedScreen extends StatefulWidget {
   const CouponSettingsAdvancedScreen({super.key});
 
@@ -3133,6 +3623,10 @@ class CouponSettingsAdvancedScreen extends StatefulWidget {
 
 class _CouponSettingsAdvancedScreenState extends State<CouponSettingsAdvancedScreen> {
   bool _loading = false;
+  static const _size=50;
+  int _page=1, _total=0, _revision=0;
+  String _error='';
+  int get _last=>_total==0?1:(_total+_size-1)~/_size;
   List<Map<String, dynamic>> _groups = [];
   List<Map<String, dynamic>> _coupons = [];
   List<Map<String, dynamic>> _goodsTypes = [];
@@ -3141,35 +3635,45 @@ class _CouponSettingsAdvancedScreenState extends State<CouponSettingsAdvancedScr
   List<Map<String, dynamic>> _packages = [];
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void initState() {
+    super.initState();
     _load();
   }
 
-  Future<void> _load() async {
+  Future<void> _load() => _fetch(_page,all:true);
+
+  Future<void> _fetch(int page,{bool all=false}) async {
     final client = context.read<AppState>().apiClient;
     if (client == null) return;
-    setState(() => _loading = true);
+    final current=++_revision;
+    setState((){_loading=true;_error='';});
     try {
-      final res = await Future.wait([
-        client.getJson('/admin/api/v1/coupon-groups'),
-        client.getJson('/admin/api/v1/coupons'),
-        client.getJson('/admin/api/v1/goods-types'),
-        client.getJson('/admin/api/v1/regions'),
-        client.getJson('/admin/api/v1/plan-groups'),
-        client.getJson('/admin/api/v1/packages'),
+      final res=await Future.wait([
+        client.getJson('/admin/api/v1/coupons',query:{'limit':'$_size','offset':'${(page-1)*_size}'}),
+        if(all)...[
+          client.getJson('/admin/api/v1/coupon-groups'),
+          client.getJson('/admin/api/v1/goods-types'),
+          client.getJson('/admin/api/v1/regions'),
+          client.getJson('/admin/api/v1/plan-groups'),
+          client.getJson('/admin/api/v1/packages',query:{'limit':'3000','offset':'0'}),
+        ],
       ]);
-      if (!mounted) return;
-      setState(() {
-        _groups = (res[0]['items'] as List<dynamic>? ?? []).map(_asMap).toList();
-        _coupons = (res[1]['items'] as List<dynamic>? ?? []).map(_asMap).toList();
-        _goodsTypes = (res[2]['items'] as List<dynamic>? ?? []).map(_asMap).toList();
-        _regions = (res[3]['items'] as List<dynamic>? ?? []).map(_asMap).toList();
-        _planGroups = (res[4]['items'] as List<dynamic>? ?? []).map(_asMap).toList();
-        _packages = (res[5]['items'] as List<dynamic>? ?? []).map(_asMap).toList();
+      if(!mounted||current!=_revision)return;
+      List<Data> items(int index)=>(res[index]['items'] as List? ?? []).map(_asMap).toList();
+      final coupons=items(0);
+      final total=_toInt(res[0]['total'],coupons.length);
+      final last=total<=0?1:(total+_size-1)~/_size;
+      if(page>last)return _fetch(last,all:all);
+      setState((){
+        _page=page;_total=total;_coupons=coupons;
+        if(all){
+          _groups=items(1);_goodsTypes=items(2);_regions=items(3);_planGroups=items(4);_packages=items(5);
+        }
       });
-    } finally {
-      if (mounted) setState(() => _loading = false);
+    }catch(_){
+      if(mounted&&current==_revision)setState(()=>_error='读取失败，请下拉刷新重试');
+    }finally{
+      if(mounted&&current==_revision)setState(()=>_loading=false);
     }
   }
 
@@ -3254,7 +3758,7 @@ class _CouponSettingsAdvancedScreenState extends State<CouponSettingsAdvancedScr
                       padding: const EdgeInsets.all(10),
                       decoration: BoxDecoration(
                         border: Border.all(color: const Color(0xFFE2E8F0)),
-                        borderRadius: BorderRadius.circular(10),
+                        borderRadius: BorderRadius.circular(3),
                       ),
                       child: Column(
                         children: [
@@ -3484,143 +3988,20 @@ class _CouponSettingsAdvancedScreenState extends State<CouponSettingsAdvancedScr
     await _load();
   }
 
-  Future<void> _editCoupon({Map<String, dynamic>? row}) async {
-    final id = row == null ? null : _pick(row, const ['id', 'ID']);
-    final codeCtl = TextEditingController(text: row == null ? '' : _pickStr(row, const ['code', 'Code']));
-    final discountCtl = TextEditingController(text: '${row == null ? 100 : _pickInt(row, const ['discount_permille', 'DiscountPermille'], 100)}');
-    final totalCtl = TextEditingController(text: '${row == null ? -1 : _pickInt(row, const ['total_limit', 'TotalLimit'], -1)}');
-    final perCtl = TextEditingController(text: '${row == null ? -1 : _pickInt(row, const ['per_user_limit', 'PerUserLimit'], -1)}');
-    String groupId = row == null ? '' : _asStr(_pick(row, const ['product_group_id', 'ProductGroupID']));
-    bool newOnly = row != null && _pickBool(row, const ['new_user_only', 'NewUserOnly'], false);
-    bool active = row == null ? true : _pickBool(row, const ['active', 'Active'], true);
-    final ok = await showDialog<String>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setModal) => AlertDialog(
-          title: Text(id == null ? '新增优惠码' : '编辑优惠码'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(controller: codeCtl, decoration: const InputDecoration(labelText: '优惠码')),
-                const SizedBox(height: 8),
-                TextField(controller: discountCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '减免（‰，100 即九折）')),
-                const SizedBox(height: 8),
-                DropdownButtonFormField<String>(
-                  value: _groups.any((g) => _pickStr(g, const ['id', 'ID']) == groupId) ? groupId : null,
-                  decoration: const InputDecoration(labelText: '商品组'),
-                  items: _groups
-                      .map((g) => DropdownMenuItem(value: _pickStr(g, const ['id', 'ID']), child: Text('${_pickStr(g, const ['name', 'Name'])}(#${_pickStr(g, const ['id', 'ID'])})')))
-                      .toList(),
-                  onChanged: (v) => setModal(() => groupId = v ?? ''),
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Expanded(child: TextField(controller: totalCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '总次数'))),
-                    const SizedBox(width: 8),
-                    Expanded(child: TextField(controller: perCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '单用户次数'))),
-                  ],
-                ),
-                SwitchListTile(value: newOnly, onChanged: (v) => setModal(() => newOnly = v), title: const Text('仅新用户')),
-                SwitchListTile(value: active, onChanged: (v) => setModal(() => active = v), title: const Text('启用')),
-              ],
-            ),
-          ),
-          actions: [
-            if (id != null)
-              TextButton(onPressed: () => Navigator.pop(context, 'delete'), child: const Text('删除')),
-            TextButton(onPressed: () => Navigator.pop(context, 'cancel'), child: const Text('取消')),
-            FilledButton(onPressed: () => Navigator.pop(context, 'save'), child: const Text('保存')),
-          ],
-        ),
-      ),
-    );
-    final client = context.read<AppState>().apiClient;
-    if (client == null) return;
-    if (ok == 'delete' && id != null) {
-      await client.deleteJson('/admin/api/v1/coupons/$id');
-      await _load();
+  Future<void> _editCoupon({Map<String,dynamic>? row,bool batch=false})async{
+    final client=context.read<AppState>().apiClient;
+    if(client==null||_loading)return;
+    if(_groups.isEmpty && row==null){
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('请先在商品组页创建商品组')));
       return;
     }
-    if (ok != 'save') return;
-    final payload = {
-      'code': codeCtl.text.trim(),
-      'discount_permille': _toInt(discountCtl.text, 100),
-      'product_group_id': _toInt(groupId, 0),
-      'total_limit': _toInt(totalCtl.text, -1),
-      'per_user_limit': _toInt(perCtl.text, -1),
-      'new_user_only': newOnly,
-      'active': active,
-    };
-    if (id == null) {
-      await client.postJson('/admin/api/v1/coupons', body: payload);
-    } else {
-      await client.patchJson('/admin/api/v1/coupons/$id', body: payload);
-    }
-    await _load();
-  }
-
-  Future<void> _batchGenerate() async {
-    final prefixCtl = TextEditingController(text: 'CP');
-    final countCtl = TextEditingController(text: '20');
-    final lenCtl = TextEditingController(text: '8');
-    final discountCtl = TextEditingController(text: '100');
-    String groupId = _groups.isEmpty ? '' : _pickStr(_groups.first, const ['id', 'ID']);
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setModal) => AlertDialog(
-          title: const Text('批量生成优惠码'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(controller: prefixCtl, decoration: const InputDecoration(labelText: '前缀')),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Expanded(child: TextField(controller: countCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '数量'))),
-                    const SizedBox(width: 8),
-                    Expanded(child: TextField(controller: lenCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '随机长度'))),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                TextField(controller: discountCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '减免（‰，100 即九折）')),
-                const SizedBox(height: 8),
-                DropdownButtonFormField<String>(
-                  value: _groups.any((g) => _pickStr(g, const ['id', 'ID']) == groupId) ? groupId : null,
-                  decoration: const InputDecoration(labelText: '商品组'),
-                  items: _groups
-                      .map((g) => DropdownMenuItem(value: _pickStr(g, const ['id', 'ID']), child: Text('${_pickStr(g, const ['name', 'Name'])}(#${_pickStr(g, const ['id', 'ID'])})')))
-                      .toList(),
-                  onChanged: (v) => setModal(() => groupId = v ?? ''),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')),
-            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('生成')),
-          ],
-        ),
-      ),
+    final saved=await showDialog<bool>(
+      context:context,barrierDismissible:false,
+      builder:(_)=>CouponEditor(client:client,batch:batch,row:row,groups:{
+        for(final g in _groups)_pickInt(g,const ['id','ID'],0):_pickStr(g,const ['name','Name']),
+      }),
     );
-    if (ok != true) return;
-    final client = context.read<AppState>().apiClient;
-    if (client == null) return;
-    await client.postJson('/admin/api/v1/coupons/batch-generate', body: {
-      'prefix': prefixCtl.text.trim(),
-      'count': _toInt(countCtl.text, 20),
-      'length': _toInt(lenCtl.text, 8),
-      'discount_permille': _toInt(discountCtl.text, 100),
-      'product_group_id': _toInt(groupId, 0),
-      'total_limit': -1,
-      'per_user_limit': -1,
-      'new_user_only': false,
-      'active': true,
-    });
-    await _load();
+    if(mounted&&saved==true)await _fetch(row==null?1:_page);
   }
 
   @override
@@ -3654,7 +4035,7 @@ class _CouponSettingsAdvancedScreenState extends State<CouponSettingsAdvancedScr
                         margin: const EdgeInsets.only(bottom: 8),
                         decoration: BoxDecoration(
                           color: Colors.white,
-                          borderRadius: BorderRadius.circular(12),
+                          borderRadius: BorderRadius.circular(3),
                           border: Border.all(color: const Color(0xFFE5EAF2)),
                         ),
                         child: ListTile(
@@ -3674,23 +4055,30 @@ class _CouponSettingsAdvancedScreenState extends State<CouponSettingsAdvancedScr
                 children: [
                   Row(
                     children: [
-                      const Expanded(child: Text('优惠码', style: TextStyle(fontWeight: FontWeight.w700))),
-                      OutlinedButton(onPressed: _batchGenerate, child: const Text('批量生成')),
-                      const SizedBox(width: 8),
-                      FilledButton(onPressed: () => _editCoupon(), child: const Text('新增优惠码')),
+                      Expanded(child:OutlinedButton(onPressed:_loading?null:()=>_editCoupon(batch:true),child:const Text('批量生成'))),
+                      const SizedBox(width:8),
+                      Expanded(child:FilledButton(onPressed:_loading?null:()=>_editCoupon(),child:const Text('新增优惠码'))),
                     ],
                   ),
-                  const SizedBox(height: 8),
+                  if(_loading)const LinearProgressIndicator(),
+                  if(_error.isNotEmpty)Text(_error,style:const TextStyle(color:danger)),
+                  Row(children:[
+                    Expanded(child:Text('共 $_total 张',style:caption)),
+                    IconButton(tooltip:'上一页',onPressed:_loading||_page<=1?null:()=>_fetch(_page-1),icon:const Icon(Icons.chevron_left)),
+                    Text('$_page / $_last'),
+                    IconButton(tooltip:'下一页',onPressed:_loading||_page>=_last?null:()=>_fetch(_page+1),icon:const Icon(Icons.chevron_right)),
+                  ]),
+                  if(!_loading&&_error.isEmpty&&_coupons.isEmpty)const Center(child:Text('暂无优惠码',style:caption)),
                   ..._coupons.map((row) => Container(
                         margin: const EdgeInsets.only(bottom: 8),
                         decoration: BoxDecoration(
                           color: Colors.white,
-                          borderRadius: BorderRadius.circular(12),
+                          borderRadius: BorderRadius.circular(3),
                           border: Border.all(color: const Color(0xFFE5EAF2)),
                         ),
                         child: ListTile(
                           title: Text(_asStr(row['code'])),
-                          subtitle: Text('折扣:${_toInt(row['discount_permille'], 0) / 10}%  商品组:${_groupName(row['product_group_id'])}'),
+                          subtitle: Text('减免 ${_reduction(_toInt(row['discount_permille'], 0),10)}  ·  ${_groupName(row['product_group_id'])}'),
                           trailing: Icon(row['active'] == true ? Icons.check_circle : Icons.pause_circle),
                           onTap: () => _editCoupon(row: row),
                         ),
@@ -3739,8 +4127,8 @@ class _EmailSettingsAdvancedScreenState extends State<EmailSettingsAdvancedScree
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void initState() {
+    super.initState();
     _load();
   }
 
@@ -3836,7 +4224,15 @@ class _EmailSettingsAdvancedScreenState extends State<EmailSettingsAdvancedScree
                 const SizedBox(height: 8),
                 TextField(controller: subjectCtl, decoration: const InputDecoration(labelText: '主题')),
                 const SizedBox(height: 8),
-                TextField(controller: bodyCtl, maxLines: 8, decoration: const InputDecoration(labelText: '内容(支持HTML)')),
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.edit_note),
+                  label: const Text('可视化编辑正文'),
+                  onPressed: () async {
+                    final result = await Navigator.push<String>(context, MaterialPageRoute(builder: (_) => ArticleEditor(initial: bodyCtl.text, mail: true)));
+                    if (result != null && context.mounted) bodyCtl.text = result;
+                  },
+                ),
+                ExpansionTile(title: const Text('HTML 源码'), children: [TextField(controller: bodyCtl, maxLines: 8)]),
                 SwitchListTile(value: enabled, onChanged: (v) => setModal(() => enabled = v), title: const Text('启用')),
               ],
             ),
@@ -3853,6 +4249,7 @@ class _EmailSettingsAdvancedScreenState extends State<EmailSettingsAdvancedScree
     final client = context.read<AppState>().apiClient;
     if (client == null) return;
     if (action == 'delete' && id != null) {
+      if (!mounted || !await confirmAction(context, '删除邮件模板', '确定删除该模板吗？', destructive: true)) return;
       await client.deleteJson('/admin/api/v1/email-templates/$id');
       await _load();
       return;
@@ -3880,59 +4277,64 @@ class _EmailSettingsAdvancedScreenState extends State<EmailSettingsAdvancedScree
         title: const Text('邮箱模板设置'),
         actions: [
           IconButton(onPressed: _loading ? null : _load, icon: const Icon(Icons.refresh)),
-          TextButton(onPressed: _loading ? null : _save, child: const Text('保存')),
+          _SaveAction(onSave: _loading ? null : _save),
         ],
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
         children: [
-          TextField(controller: hostCtl, decoration: const InputDecoration(labelText: 'SMTP Host')),
-          const SizedBox(height: 8),
-          TextField(controller: portCtl, decoration: const InputDecoration(labelText: 'SMTP Port')),
-          const SizedBox(height: 8),
-          TextField(controller: userCtl, decoration: const InputDecoration(labelText: 'SMTP User')),
-          const SizedBox(height: 8),
-          TextField(controller: passCtl, decoration: const InputDecoration(labelText: 'SMTP Pass')),
-          const SizedBox(height: 8),
-          TextField(controller: fromCtl, decoration: const InputDecoration(labelText: 'SMTP From')),
-          SwitchListTile(value: smtpEnabled, onChanged: (v) => setState(() => smtpEnabled = v), title: const Text('启用SMTP')),
-          SwitchListTile(value: emailEnabled, onChanged: (v) => setState(() => emailEnabled = v), title: const Text('启用邮件')),
-          SwitchListTile(value: emailExpireEnabled, onChanged: (v) => setState(() => emailExpireEnabled = v), title: const Text('到期提醒邮件')),
-          TextField(controller: expireDaysCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '到期提醒天数')),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(child: TextField(controller: smtpTestToCtl, decoration: const InputDecoration(labelText: 'SMTP测试收件人'))),
-              const SizedBox(width: 8),
-              FilledButton(onPressed: _sendTest, child: const Text('测试发送')),
-            ],
-          ),
-          const SizedBox(height: 16),
-          Row(
-            children: [
-              const Expanded(child: Text('邮件模板', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15))),
-              FilledButton.icon(
-                onPressed: () => _editTemplate(),
-                icon: const Icon(Icons.add, size: 16),
-                label: const Text('新增'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          ..._templates.map((row) => Container(
-                margin: const EdgeInsets.only(bottom: 8),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: const Color(0xFFE5EAF2)),
+          Panel(title: '发件服务器', child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            TextField(controller: hostCtl, decoration: const InputDecoration(labelText: 'SMTP 服务器')),
+            const SizedBox(height: 14),
+            TextField(controller: portCtl, decoration: const InputDecoration(labelText: '端口')),
+            const SizedBox(height: 14),
+            TextField(controller: userCtl, decoration: const InputDecoration(labelText: '登录账号')),
+            const SizedBox(height: 14),
+            TextField(controller: passCtl, obscureText: true, decoration: const InputDecoration(labelText: 'SMTP 密码')),
+            const SizedBox(height: 14),
+            TextField(controller: fromCtl, decoration: const InputDecoration(labelText: '发件人地址')),
+          ])),
+          const SizedBox(height: 12),
+          Panel(title: '邮件通知', child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            SwitchListTile(value: smtpEnabled, onChanged: (v) => setState(() => smtpEnabled = v), title: const Text('启用SMTP')),
+            SwitchListTile(value: emailEnabled, onChanged: (v) => setState(() => emailEnabled = v), title: const Text('启用邮件')),
+            SwitchListTile(value: emailExpireEnabled, onChanged: (v) => setState(() => emailExpireEnabled = v), title: const Text('到期提醒邮件')),
+            TextField(controller: expireDaysCtl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: '到期提醒天数')),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Expanded(child: TextField(controller: smtpTestToCtl, decoration: const InputDecoration(labelText: 'SMTP测试收件人'))),
+                const SizedBox(width: 8),
+                FilledButton(onPressed: _sendTest, child: const Text('测试发送')),
+              ],
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                const Expanded(child: Text('邮件模板', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15))),
+                FilledButton.icon(
+                  onPressed: () => _editTemplate(),
+                  icon: const Icon(Icons.add, size: 16),
+                  label: const Text('新增'),
                 ),
-                child: ListTile(
-                  title: Text(_asStr(row['name'])),
-                  subtitle: Text(_asStr(row['subject'])),
-                  trailing: Icon(row['enabled'] == true ? Icons.check_circle : Icons.pause_circle),
-                  onTap: () => _editTemplate(row: row),
-                ),
-              )),
+              ],
+            ),
+            const SizedBox(height: 14),
+            ..._templates.map((row) => Container(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(3),
+                    border: Border.all(color: const Color(0xFFE5EAF2)),
+                  ),
+                  child: ListTile(
+                    title: Text(_asStr(row['name'])),
+                    subtitle: Text(_asStr(row['subject'])),
+                    trailing: Icon(row['enabled'] == true ? Icons.check_circle : Icons.pause_circle),
+                    onTap: () => _editTemplate(row: row),
+                  ),
+                )),
+          ])),
         ],
       ),
     );
@@ -3953,8 +4355,8 @@ class _AdminProfileSettingsScreenState extends State<AdminProfileSettingsScreen>
   List<Map<String, dynamic>> _permissions = [];
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void initState() {
+    super.initState();
     _load();
   }
 
@@ -4078,8 +4480,7 @@ class _AdminProfileSettingsScreenState extends State<AdminProfileSettingsScreen>
 
   @override
   Widget build(BuildContext context) {
-    final qq = _pickStr(_profile, const ['qq', 'QQ']);
-    final avatar = qq.isEmpty ? '' : 'https://q1.qlogo.cn/g?b=qq&nk=$qq&s=100';
+
     final permissions = _pick(_profile, const ['permissions', 'Permissions']) as List<dynamic>? ?? const [];
     return Scaffold(
       appBar: AppBar(
@@ -4099,18 +4500,12 @@ class _AdminProfileSettingsScreenState extends State<AdminProfileSettingsScreen>
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
                 color: Colors.white,
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(3),
                 border: Border.all(color: const Color(0xFFE5EAF2)),
               ),
               child: Row(
                 children: [
-                  CircleAvatar(
-                    radius: 24,
-                    foregroundImage: avatar.isEmpty ? null : NetworkImage(avatar),
-                    child: avatar.isEmpty
-                        ? Text(_pickStr(_profile, const ['username', 'Username']).isEmpty ? 'A' : _pickStr(_profile, const ['username', 'Username']).characters.first)
-                        : null,
-                  ),
+                  AccountPhoto(url:userPhoto(context.read<AppState>().apiClient?.baseUrl??'',_profile), radius:22),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Column(
@@ -4130,7 +4525,7 @@ class _AdminProfileSettingsScreenState extends State<AdminProfileSettingsScreen>
             Container(
               decoration: BoxDecoration(
                 color: Colors.white,
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(3),
                 border: Border.all(color: const Color(0xFFE5EAF2)),
               ),
               child: ListTile(
@@ -4145,7 +4540,7 @@ class _AdminProfileSettingsScreenState extends State<AdminProfileSettingsScreen>
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
                 color: Colors.white,
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(3),
                 border: Border.all(color: const Color(0xFFE5EAF2)),
               ),
               child: Column(
@@ -4167,94 +4562,6 @@ class _AdminProfileSettingsScreenState extends State<AdminProfileSettingsScreen>
                 ],
               ),
             ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class CmsUploadsSimpleScreen extends StatefulWidget {
-  const CmsUploadsSimpleScreen({super.key});
-
-  @override
-  State<CmsUploadsSimpleScreen> createState() => _CmsUploadsSimpleScreenState();
-}
-
-class _CmsUploadsSimpleScreenState extends State<CmsUploadsSimpleScreen> {
-  bool _loading = false;
-  List<Map<String, dynamic>> _items = [];
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _load();
-  }
-
-  Future<void> _load() async {
-    final client = context.read<AppState>().apiClient;
-    if (client == null) return;
-    setState(() => _loading = true);
-    try {
-      final res = await client.getJson('/admin/api/v1/uploads', query: {'limit': '100', 'offset': '0'});
-      if (!mounted) return;
-      setState(() => _items = (res['items'] as List<dynamic>? ?? []).map(_asMap).toList());
-    } finally {
-      if (mounted) setState(() => _loading = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('上传中心'),
-        actions: [IconButton(onPressed: _loading ? null : _load, icon: const Icon(Icons.refresh))],
-      ),
-      body: RefreshIndicator(
-        onRefresh: _load,
-        child: ListView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
-          children: [
-            const Text('媒体文件列表（简化版）', style: TextStyle(fontWeight: FontWeight.w700)),
-            const SizedBox(height: 8),
-            if (_loading && _items.isEmpty)
-              const Padding(
-                padding: EdgeInsets.only(top: 80),
-                child: Center(child: CircularProgressIndicator()),
-              )
-            else if (_items.isEmpty)
-              const Padding(
-                padding: EdgeInsets.only(top: 80),
-                child: Center(child: Text('暂无上传文件')),
-              )
-            else
-              ..._items.map((row) {
-                final name = _pickStr(row, const ['name', 'Name']).isEmpty ? _pickStr(row, const ['filename', 'Filename']) : _pickStr(row, const ['name', 'Name']);
-                final url = _pickStr(row, const ['url', 'URL', 'path', 'Path']);
-                final size = _pickStr(row, const ['size', 'Size']);
-                final createdAt = _pickStr(row, const ['created_at', 'CreatedAt']);
-                return Container(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: const Color(0xFFE5EAF2)),
-                  ),
-                  child: ListTile(
-                    title: Text(name.isEmpty ? '-' : name),
-                    subtitle: Text('大小:${size.isEmpty ? '-' : size}  时间:${createdAt.isEmpty ? '-' : createdAt}\n$url'),
-                    isThreeLine: true,
-                    onLongPress: () async {
-                      if (url.isEmpty) return;
-                      await Clipboard.setData(ClipboardData(text: url));
-                      if (!mounted) return;
-                      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已复制链接')));
-                    },
-                  ),
-                );
-              }),
           ],
         ),
       ),
@@ -4411,3 +4718,42 @@ List<String> _csvToList(String text, {required List<String> fallback}) {
 String _listToCsv(List<String> list) => list.join(',');
 
 String _jsonList(List<String> list) => '[${list.map((e) => '"$e"').join(',')}]';
+
+class _SaveAction extends StatefulWidget {
+  const _SaveAction({required this.onSave});
+  final Future<void> Function()? onSave;
+
+  @override
+  State<_SaveAction> createState() => _SaveActionState();
+}
+
+class _SaveActionState extends State<_SaveAction> {
+  bool saving = false;
+
+  Future<void> save() async {
+    final submit = widget.onSave;
+    if (saving || submit == null) return;
+    setState(() => saving = true);
+    try {
+      await submit();
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('保存失败，请检查设置后重试')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => TextButton(
+    style: TextButton.styleFrom(
+      foregroundColor: Colors.white,
+      disabledForegroundColor: Colors.white54,
+    ),
+    onPressed: saving || widget.onSave == null ? null : save,
+    child: Text(saving ? '保存中' : '保存'),
+  );
+}

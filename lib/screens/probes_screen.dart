@@ -56,34 +56,42 @@ class _ProbesScreenState extends State<ProbesScreen> {
   void _startAutoRefresh() {
     _refreshTimer?.cancel();
     _refreshTimer = Timer.periodic(const Duration(seconds: 10), (_) {
-      _fetchList();
+      if (ModalRoute.of(context)?.isCurrent == true &&
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+          !_listInFlight) {
+        _fetchList();
+      }
     });
   }
 
+  String _keyword = '';
+  bool queued = false;
   Future<void> _fetchList() async {
-    if (_api == null || _listInFlight) return;
+    if (_api == null) return;
+    if (_listInFlight) {
+      queued = true;
+      return;
+    }
     _listInFlight = true;
     setState(() => _loading = true);
     try {
       final ts = DateTime.now().millisecondsSinceEpoch;
       final resp = await _api!.listProbes(
-        keyword: _keywordCtl.text.trim(),
+        keyword: _keyword,
         status: _status,
         limit: _pageSize,
         offset: (_page - 1) * _pageSize,
         timestamp: ts,
       );
-      final slaMap = await _loadSlaForRows(resp.items, ts);
+      if (queued) return;
       if (!mounted) return;
       setState(() {
         _rows = resp.items;
         _total = resp.total;
-        _slaMap
-          ..clear()
-          ..addAll(slaMap);
         _lastRefreshAt = DateTime.now();
         _refreshError = '';
       });
+      unawaited(_refreshSla(resp.items, ts));
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -94,27 +102,54 @@ class _ProbesScreenState extends State<ProbesScreen> {
       ).showSnackBar(SnackBar(content: Text('刷新失败: $e')));
     } finally {
       _listInFlight = false;
-      if (mounted) setState(() => _loading = false);
+      if (mounted && queued) {
+        queued = false;
+        _fetchList();
+      }
+      if (mounted && !_listInFlight) setState(() => _loading = false);
     }
   }
 
-  Future<Map<int, double?>> _loadSlaForRows(
-    List<ProbeNode> rows,
-    int ts,
-  ) async {
-    if (_api == null) return {};
-    final result = <int, double?>{};
-    await Future.wait(
-      rows.map((row) async {
-        try {
-          final sla = await _api!.getProbeSla(row.id, days: 7, timestamp: ts);
-          result[row.id] = sla?.uptimePercent;
-        } catch (_) {
-          result[row.id] = null;
-        }
-      }),
-    );
-    return result;
+  // SLA is a secondary 7-day statistic; do not delay or flood the 10s
+  // refresh of the live probe status with a request per node.
+  final _slaUpdated = <int, DateTime>{};
+  final _slaPending = <int>{};
+  Future<void> _refreshSla(List<ProbeNode> rows, int ts) async {
+    final api = _api;
+    if (api == null) return;
+    final ids = rows
+        .map((r) => r.id)
+        .where(
+          (id) =>
+              !_slaPending.contains(id) &&
+              (_slaUpdated[id] == null ||
+                  DateTime.now().difference(_slaUpdated[id]!).inMinutes >= 1),
+        )
+        .toSet()
+        .toList();
+    for (int i = 0; i < ids.length; i += 3) {
+      if (!mounted ||
+          api != _api ||
+          !identical(_rows, rows) ||
+          ModalRoute.isCurrentOf(context) != true) {
+        return;
+      }
+      await Future.wait(
+        ids.skip(i).take(3).map((id) async {
+          if (!_slaPending.add(id)) return;
+          try {
+            final sla = await api.getProbeSla(id, days: 7, timestamp: ts);
+            if (!mounted || api != _api) return;
+            _slaUpdated[id] = DateTime.now();
+            setState(() => _slaMap[id] = sla?.uptimePercent);
+          } catch (_) {
+            /* Retain last available SLA. */
+          } finally {
+            _slaPending.remove(id);
+          }
+        }),
+      );
+    }
   }
 
   Future<void> _openCreateDialog() async {
@@ -296,13 +331,10 @@ class _ProbesScreenState extends State<ProbesScreen> {
                 onPressed: _loading ? null : _fetchList,
                 icon: const Icon(Icons.refresh),
               ),
-              Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: FilledButton.icon(
-                  onPressed: _creating ? null : _openCreateDialog,
-                  icon: const Icon(Icons.add),
-                  label: const Text('新增探针'),
-                ),
+              IconButton(
+                tooltip: '新增探针',
+                onPressed: _creating ? null : _openCreateDialog,
+                icon: const Icon(Icons.add),
               ),
             ],
           ),
@@ -342,9 +374,9 @@ class _ProbesScreenState extends State<ProbesScreen> {
       margin: const EdgeInsets.fromLTRB(12, 8, 12, 6),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(3),
         gradient: const LinearGradient(
-          colors: [Color(0xFF1E88E5), Color(0xFF42A5F5)],
+          colors: [Color(0xFF0052D9), Color(0xFF1677FF)],
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
         ),
@@ -356,7 +388,7 @@ class _ProbesScreenState extends State<ProbesScreen> {
             height: 38,
             decoration: BoxDecoration(
               color: Colors.white24,
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(3),
             ),
             child: const Icon(Icons.radar, color: Colors.white, size: 22),
           ),
@@ -364,7 +396,7 @@ class _ProbesScreenState extends State<ProbesScreen> {
           Expanded(
             child: Text(
               _refreshError.isEmpty
-                  ? '探针概览 · 上次刷新：$refreshText'
+                  ? '上次刷新  $refreshText'
                   : '上次刷新：$refreshText，刷新失败：$_refreshError',
               style: Theme.of(
                 context,
@@ -377,52 +409,70 @@ class _ProbesScreenState extends State<ProbesScreen> {
   }
 
   Widget _buildFilters() {
-    return Container(
-      margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-      child: Container(
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: const Color(0xFFE2E8F0)),
-        ),
-        child: Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            SizedBox(
-              width: 240,
-              child: TextField(
-                controller: _keywordCtl,
-                decoration: const InputDecoration(
-                  hintText: '按名称/AgentID搜索',
-                  prefixIcon: Icon(Icons.search),
-                ),
+    void query() {
+      FocusScope.of(context).unfocus();
+      _page = 1;
+      _keyword = _keywordCtl.text.trim();
+      _fetchList();
+    }
+
+    const padding = EdgeInsets.symmetric(horizontal: 8, vertical: 10);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 2, 12, 10),
+      child: Row(
+        children: [
+          Expanded(
+            child: TextField(
+              controller: _keywordCtl,
+              onSubmitted: (_) => query(),
+              style: const TextStyle(fontSize: 13),
+              textInputAction: TextInputAction.search,
+              decoration: const InputDecoration(
+                hintText: '名称 / Agent ID',
+                isDense: true,
+                contentPadding: padding,
               ),
             ),
-            SizedBox(
-              width: 140,
-              child: DropdownButtonFormField<String>(
-                value: _status.isEmpty ? null : _status,
-                decoration: const InputDecoration(hintText: '状态'),
-                items: const [
-                  DropdownMenuItem(value: 'online', child: Text('在线')),
-                  DropdownMenuItem(value: 'offline', child: Text('离线')),
-                ],
-                onChanged: (value) => setState(() => _status = value ?? ''),
+          ),
+          const SizedBox(width: 6),
+          SizedBox(
+            width: 84,
+            child: DropdownButtonFormField<String>(
+              isExpanded: true,
+              initialValue: _status,
+              style: const TextStyle(
+                fontFamily: 'Roboto',
+                color: Colors.black87,
+                fontSize: 13,
               ),
-            ),
-            FilledButton.icon(
-              onPressed: () {
-                setState(() => _page = 1);
-                _fetchList();
+              decoration: const InputDecoration(
+                isDense: true,
+                contentPadding: padding,
+              ),
+              items: [
+                for (final entry in const {
+                  '': '全部',
+                  'online': '在线',
+                  'offline': '离线',
+                }.entries)
+                  DropdownMenuItem(value: entry.key, child: Text(entry.value)),
+              ],
+              onChanged: (v) {
+                _status = v ?? '';
+                query();
               },
-              icon: const Icon(Icons.search, size: 16),
-              label: const Text('查询'),
             ),
-          ],
-        ),
+          ),
+          const SizedBox(width: 6),
+          FilledButton(
+            onPressed: query,
+            style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              minimumSize: const Size(52, 40),
+            ),
+            child: const Text('查询'),
+          ),
+        ],
       ),
     );
   }
@@ -493,13 +543,13 @@ class _ProbesScreenState extends State<ProbesScreen> {
         return Material(
           color: Colors.transparent,
           child: InkWell(
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(3),
             onTap: () => _openDetail(row),
             child: Container(
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
                 color: Theme.of(context).colorScheme.surface,
-                borderRadius: BorderRadius.circular(14),
+                borderRadius: BorderRadius.circular(3),
                 border: Border.all(
                   color: Theme.of(
                     context,
@@ -541,11 +591,11 @@ class _ProbesScreenState extends State<ProbesScreen> {
                     children: [
                       _ProbeQuickPill(
                         label: row.osType.isEmpty ? 'OS:-' : row.osType,
-                        color: const Color(0xFF1E88E5),
+                        color: const Color(0xFF0052D9),
                       ),
                       _ProbeQuickPill(
                         label: 'SLA ${_formatSla(row.id)}',
-                        color: const Color(0xFF00A68C),
+                        color: const Color(0xFF00875A),
                       ),
                     ],
                   ),
@@ -686,7 +736,7 @@ class _StatusChip extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(
         color: color.withOpacity(0.12),
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(3),
         border: Border.all(color: color.withOpacity(0.25)),
       ),
       child: Row(
@@ -724,7 +774,7 @@ class _ProbeQuickPill extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       decoration: BoxDecoration(
         color: color.withOpacity(0.12),
-        borderRadius: BorderRadius.circular(999),
+        borderRadius: BorderRadius.circular(3),
       ),
       child: Text(
         label,
@@ -750,8 +800,8 @@ class _UsageBar extends StatelessWidget {
     final color = v < 60
         ? const Color(0xFF2E7D32)
         : v < 85
-        ? const Color(0xFFEF6C00)
-        : const Color(0xFFD32F2F);
+        ? const Color(0xFFB95400)
+        : const Color(0xFFC13430);
     return SizedBox(
       width: 120,
       child: Row(

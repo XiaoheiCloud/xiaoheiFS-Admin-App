@@ -1,3 +1,8 @@
+import 'dart:async';
+import 'vps_detail_screen.dart';
+import '../widgets/console.dart';
+import '../widgets/records.dart';
+import '../services/list_query.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -6,7 +11,8 @@ import '../app_state.dart';
 import '../services/api_client.dart';
 
 class ServersScreen extends StatefulWidget {
-  const ServersScreen({super.key});
+  final String initialStatus;
+  const ServersScreen({super.key, this.initialStatus = ""});
 
   @override
   State<ServersScreen> createState() => _ServersScreenState();
@@ -14,9 +20,19 @@ class ServersScreen extends StatefulWidget {
 
 class _ServersScreenState extends State<ServersScreen> {
   Future<List<VpsItem>>? _future;
+  List<VpsItem> _last = [];
+  String _submitted = '';
   bool _loading = false;
 
-  String _statusFilter = '';
+  late String _statusFilter = widget.initialStatus;
+  int generation = 0;
+  final search = TextEditingController();
+  @override
+  void dispose() {
+    search.dispose();
+    super.dispose();
+  }
+
   int _page = 1;
   int _pageSize = 20;
   int _total = 0;
@@ -25,237 +41,220 @@ class _ServersScreenState extends State<ServersScreen> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     final client = context.read<AppState>().apiClient;
-    if (client != null) {
+    if (client != null && _future == null) {
       _future = _load(client);
     }
   }
 
   Future<List<VpsItem>> _load(client) async {
-    setState(() => _loading = true);
+    final current = ++generation;
+    final status = _statusFilter;
+    final key = _submitted;
+    _loading = true;
     try {
-      final resp = await client.getJson(
+      final result = await listQuery<VpsItem>(
+        client,
         '/admin/api/v1/vps',
-        query: {
-          'limit': _pageSize.toString(),
-          'offset': ((_page - 1) * _pageSize).toString(),
-        },
+        VpsItem.fromJson,
+        limit: _pageSize,
+        offset: (_page - 1) * _pageSize,
+        cancelled: () => !mounted || generation != current,
+        matches: status.isEmpty && key.isEmpty
+            ? null
+            : (item) {
+                if (status == 'expiring') {
+                  final due = DateTime.tryParse(item.expireAt);
+                  if (due == null ||
+                      due.isAfter(
+                        DateTime.now().add(const Duration(days: 7)),
+                      )) {
+                    return false;
+                  }
+                } else if (status.isNotEmpty && item.adminStatus != status) {
+                  return false;
+                }
+                return key.isEmpty ||
+                    [
+                      item.id.toString(),
+                      item.name,
+                      item.ip,
+                      item.userId.toString(),
+                      item.packageName,
+                      item.region,
+                      item.automationInstanceId,
+                    ].any((v) => v.toLowerCase().contains(key));
+              },
       );
-      final items = (resp['items'] as List<dynamic>? ?? [])
-          .map((e) => VpsItem.fromJson(e as Map<String, dynamic>))
-          .toList();
-      _total = (resp['total'] as int?) ?? items.length;
-      await _attachUsernames(client, items);
-      if (_statusFilter.isNotEmpty) {
-        return items.where((e) => e.adminStatus == _statusFilter).toList();
+      if (generation != current || !mounted) return [];
+      for (final item in result.items) {
+        item.username = _names[item.userId];
       }
-      return items;
+      unawaited(_attachUsernames(client, result.items, current));
+      _last = result.items;
+      _total = result.total;
+      return result.items;
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && generation == current) setState(() => _loading = false);
     }
   }
 
-  void _refresh() {
+  Future<void> _refresh() async {
+    if (!mounted) return;
     final client = context.read<AppState>().apiClient;
-    if (client != null) setState(() => _future = _load(client));
+    if (client == null) return;
+    setState(() {
+      _future = _load(client);
+    });
+    try {
+      await _future;
+    } catch (_) {
+      /* FutureBuilder shows the retry action. */
+    }
   }
 
-  Future<void> _attachUsernames(client, List<VpsItem> items) async {
-    final ids = items.map((e) => e.userId).toSet();
-    for (final id in ids) {
-      if (id <= 0) continue;
-      try {
-        final user = await client.getJson('/admin/api/v1/users/$id');
-        final map = user['user'] is Map<String, dynamic>
-            ? user['user'] as Map<String, dynamic>
-            : (user['data'] is Map<String, dynamic>
-                  ? user['data'] as Map<String, dynamic>
-                  : user);
-        final name = map['username'] as String?;
-        final role = map['role'] as String?;
-        if (name == null || name.isEmpty) continue;
-        for (final item in items) {
-          if (item.userId == id) {
-            item.username = name;
-            if (role != null && role.isNotEmpty) {
-              item.userRole = role;
-            }
-          }
-        }
-      } catch (_) {
-        continue;
+  final _names = <int, String>{};
+  Future<void> _attachUsernames(
+    ApiClient client,
+    List<VpsItem> items,
+    int current,
+  ) async {
+    final users = await identities(client, items.map((e) => e.userId));
+    if (!mounted || generation != current || users.isEmpty) return;
+    for (final item in items) {
+      final name = users[item.userId]?['username']?.toString();
+      if (name != null && name.isNotEmpty) {
+        _names[item.userId] = name;
+        item.username = name;
       }
     }
+    setState(() {});
   }
 
   @override
-  Widget build(BuildContext context) {
-    return FutureBuilder<List<VpsItem>>(
-      future: _future,
-      builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
-          return const Center(child: CircularProgressIndicator());
-        }
-        if (snapshot.hasError) {
-          return Center(child: Text('加载失败：$snapshot'));
-        }
-        final items = snapshot.data ?? [];
-        return RefreshIndicator(
-          onRefresh: () async => _refresh(),
-          child: ListView(
-            physics: const AlwaysScrollableScrollPhysics(),
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
-            children: [
-              Container(
-                padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
-                decoration: BoxDecoration(
-                  gradient: const LinearGradient(
-                    colors: [Color(0xFF1E88E5), Color(0xFF42A5F5)],
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                  ),
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '服务器管理',
-                            style: Theme.of(context).textTheme.titleMedium
-                                ?.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                  color: Colors.white,
-                                ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '下拉可快速刷新，支持前端同款新建记录',
-                            style: Theme.of(context).textTheme.bodySmall
-                                ?.copyWith(
-                                  color: Colors.white.withOpacity(0.9),
-                                ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const Icon(Icons.dns_outlined, color: Colors.white),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: FilledButton.icon(
-                      onPressed: _loading ? null : _openCreateRecord,
-                      icon: const Icon(Icons.add),
-                      label: const Text('新建记录'),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: _loading ? null : _refresh,
-                      icon: const Icon(Icons.refresh),
-                      label: const Text('刷新数据'),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              _StatusTabs(
-                value: _statusFilter,
-                onChanged: (value) {
-                  _statusFilter = value;
-                  _page = 1;
-                  _refresh();
-                },
-              ),
-              const SizedBox(height: 12),
-              _VpsStatsStrip(items: items),
-              const SizedBox(height: 10),
-              if (items.isEmpty)
-                const Center(child: Text('暂无实例'))
-              else
-                ...items.map(
-                  (item) => _VpsTile(item: item, onAction: _handleAction),
-                ),
-              const SizedBox(height: 12),
-              _PaginationBar(
-                page: _page,
-                pageSize: _pageSize,
-                total: _total,
-                onPrev: _page > 1
-                    ? () {
-                        _page -= 1;
-                        _refresh();
-                      }
-                    : null,
-                onNext: _page * _pageSize < _total
-                    ? () {
-                        _page += 1;
-                        _refresh();
-                      }
-                    : null,
-              ),
-            ],
-          ),
-        );
+  Widget build(BuildContext context) => FutureBuilder<List<VpsItem>>(
+    future: _future,
+    builder: (_, snapshot) => Records(
+      live: true,
+      title: '云服务器',
+      refresh: _refresh,
+      page: _page,
+      total: _total,
+      pageSize: _pageSize,
+      busy: _loading,
+      error: snapshot.hasError
+          ? readFailure(snapshot.error, '实例加载失败，请检查网络或管理权限。')
+          : null,
+      empty: '暂无符合条件的实例',
+      create: FilledButton.icon(
+        onPressed: _openCreateRecord,
+        icon: const Icon(Icons.add, size: 17),
+        label: const Text('新建记录'),
+      ),
+      filters: Filters(
+        controller: search,
+        hint: '实例名、IP 或 ID',
+        status: _statusFilter,
+        choices: const {
+          '': '全部',
+          'expiring': '7 天内及已到期',
+          'normal': '正常',
+          'locked': '锁定',
+          'abuse': '滥用',
+          'fraud': '欺诈',
+        },
+        onStatus: (v) {
+          _statusFilter = v;
+          _page = 1;
+          _refresh();
+        },
+        onSearch: () {
+          _submitted = search.text.trim().toLowerCase();
+          _page = 1;
+          _refresh();
+        },
+        reset: () {
+          search.clear();
+          _submitted = '';
+          _statusFilter = '';
+          _page = 1;
+          _refresh();
+        },
+      ),
+      onPage: (n) {
+        _page = n;
+        _refresh();
       },
-    );
-  }
+      children: [
+        for (final item in snapshot.data ?? _last)
+          _VpsTile(item: item, onAction: _handleAction, afterDetail: _refresh),
+      ],
+    ),
+  );
 
+  final pending = <int>{};
   Future<void> _handleAction(VpsItem item, String action) async {
     final client = context.read<AppState>().apiClient;
     if (client == null) return;
-    switch (action) {
-      case 'refresh':
-        await client.postJson('/admin/api/v1/vps/${item.id}/refresh');
-        break;
-      case 'lock':
-        await client.postJson('/admin/api/v1/vps/${item.id}/lock');
-        break;
-      case 'unlock':
-        await client.postJson('/admin/api/v1/vps/${item.id}/unlock');
-        break;
-      case 'emergency':
-        await client.postJson('/admin/api/v1/vps/${item.id}/emergency-renew');
-        break;
-      case 'delete':
-        await client.postJson(
-          '/admin/api/v1/vps/${item.id}/delete',
-          body: {'reason': item.deleteReason},
-        );
-        break;
-      case 'resize':
-        await client.postJson(
-          '/admin/api/v1/vps/${item.id}/resize',
-          body: item.resizePayload,
-        );
-        break;
-      case 'status':
-        await client.postJson(
-          '/admin/api/v1/vps/${item.id}/status',
-          body: item.statusPayload,
-        );
-        break;
-      case 'expire':
-        await client.patchJson(
-          '/admin/api/v1/vps/${item.id}/expire-at',
-          body: item.expirePayload,
-        );
-        break;
-      case 'edit':
-        await client.patchJson(
-          '/admin/api/v1/vps/${item.id}',
-          body: item.editPayload,
-        );
-        break;
+    if (!pending.add(item.id)) return;
+    try {
+      switch (action) {
+        case 'refresh':
+          await client.postJson('/admin/api/v1/vps/${item.id}/refresh');
+          break;
+        case 'lock':
+          await client.postJson('/admin/api/v1/vps/${item.id}/lock');
+          break;
+        case 'unlock':
+          await client.postJson('/admin/api/v1/vps/${item.id}/unlock');
+          break;
+        case 'emergency':
+          await client.postJson('/admin/api/v1/vps/${item.id}/emergency-renew');
+          break;
+        case 'delete':
+          await client.postJson(
+            '/admin/api/v1/vps/${item.id}/delete',
+            body: {'reason': item.deleteReason},
+          );
+          break;
+        case 'resize':
+          await client.postJson(
+            '/admin/api/v1/vps/${item.id}/resize',
+            body: item.resizePayload,
+          );
+          break;
+        case 'status':
+          await client.postJson(
+            '/admin/api/v1/vps/${item.id}/status',
+            body: item.statusPayload,
+          );
+          break;
+        case 'expire':
+          await client.patchJson(
+            '/admin/api/v1/vps/${item.id}/expire-at',
+            body: item.expirePayload,
+          );
+          break;
+        case 'edit':
+          await client.patchJson(
+            '/admin/api/v1/vps/${item.id}',
+            body: item.editPayload,
+          );
+          break;
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('实例操作已提交')));
+      await _refresh();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('操作失败，$e')));
+      }
+    } finally {
+      pending.remove(item.id);
     }
-    _refresh();
   }
 
   Future<void> _openCreateRecord() async {
@@ -275,339 +274,190 @@ class _VpsTile extends StatelessWidget {
   final VpsItem item;
   final Future<void> Function(VpsItem, String) onAction;
 
-  const _VpsTile({required this.item, required this.onAction});
+  final Future<void> Function() afterDetail;
+  const _VpsTile({
+    required this.afterDetail,
+    required this.item,
+    required this.onAction,
+  });
 
-  void _openActionSheet(
-    BuildContext context,
-    VpsItem item,
-    Future<void> Function(VpsItem, String) onAction,
-  ) {
-    showModalBottomSheet<void>(
+  Future<void> _actions(BuildContext context) async {
+    final locked = item.adminStatus == 'locked' || item.status == 'locked';
+    final choice = await showModalBottomSheet<String>(
       context: context,
-      showDragHandle: true,
       isScrollControlled: true,
-      builder: (context) => SafeArea(
-        child: DraggableScrollableSheet(
-          expand: false,
-          initialChildSize: 0.7,
-          minChildSize: 0.35,
-          maxChildSize: 0.95,
-          builder: (context, controller) => ListView(
-            controller: controller,
-            padding: const EdgeInsets.all(16),
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(ctx).height * .75,
+          ),
+          child: ListView(
+            shrinkWrap: true,
             children: [
-              Text(
-                '实例 #${item.id}',
-                style: Theme.of(context).textTheme.titleMedium,
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+                child: Text(
+                  '实例 #${item.id}  ·  ${item.name}',
+                  style: titleStyle,
+                ),
               ),
-              const SizedBox(height: 4),
-              Text(
-                '用户 ${item.username ?? item.userId} · ${_statusLabel(item.status)}',
-                style: Theme.of(
-                  context,
-                ).textTheme.bodySmall?.copyWith(color: Colors.black54),
-              ),
-              const SizedBox(height: 12),
-              _ActionGroup(
-                title: '常用操作',
-                children: [
-                  _ActionTile(
-                    icon: Icons.login,
-                    title: '登录面板',
-                    subtitle: '打开实例控制面板',
-                    onTap: () async {
-                      Navigator.pop(context);
-                      await _openPanel(context, item);
-                    },
-                  ),
-                  _ActionTile(
-                    icon: Icons.refresh,
-                    title: '刷新实例',
-                    subtitle: '同步最新状态',
-                    onTap: () async {
-                      Navigator.pop(context);
-                      await onAction(item, 'refresh');
-                    },
-                  ),
-                  _ActionTile(
-                    icon: Icons.schedule,
-                    title: '修改到期',
-                    subtitle: '调整实例到期时间',
-                    onTap: () async {
-                      Navigator.pop(context);
-                      await _openExpire(context, item);
-                    },
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              _ActionGroup(
-                title: '配置与状态',
-                children: [
-                  _ActionTile(
-                    icon: Icons.tune,
-                    title: '编辑配置',
-                    subtitle: '调整套餐/规格等字段',
-                    onTap: () async {
-                      Navigator.pop(context);
-                      await _openEdit(context, item);
-                    },
-                  ),
-                  _ActionTile(
-                    icon: Icons.swap_horiz,
-                    title: '改配',
-                    subtitle: '调整 CPU/内存/磁盘/带宽',
-                    onTap: () async {
-                      Navigator.pop(context);
-                      await _openResize(context, item);
-                    },
-                  ),
-                  _ActionTile(
-                    icon: Icons.rule_folder,
-                    title: '设置状态',
-                    subtitle: 'normal/abuse/fraud/locked',
-                    onTap: () async {
-                      Navigator.pop(context);
-                      await _openStatus(context, item);
-                    },
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              _ActionGroup(
-                title: '风险操作',
-                children: [
-                  _ActionTile(
-                    icon: Icons.warning_amber,
-                    title: '紧急续费',
-                    subtitle: '立即创建紧急续费订单',
-                    color: Colors.orange,
-                    onTap: () async {
-                      final ok = await _confirm(
-                        context,
-                        '紧急续费',
-                        '确认对该实例执行紧急续费？',
-                      );
-                      if (ok) {
-                        Navigator.pop(context);
-                        await onAction(item, 'emergency');
-                      }
-                    },
-                  ),
-                  _ActionTile(
-                    icon: Icons.lock,
-                    title: '锁定',
-                    subtitle: '禁止实例操作',
-                    color: Colors.orange,
-                    onTap: () async {
-                      final ok = await _confirm(context, '锁定实例', '确认锁定该实例？');
-                      if (ok) {
-                        Navigator.pop(context);
-                        await onAction(item, 'lock');
-                      }
-                    },
-                  ),
-                  _ActionTile(
-                    icon: Icons.lock_open,
-                    title: '解锁',
-                    subtitle: '恢复实例操作',
-                    color: Colors.orange,
-                    onTap: () async {
-                      final ok = await _confirm(context, '解锁实例', '确认解锁该实例？');
-                      if (ok) {
-                        Navigator.pop(context);
-                        await onAction(item, 'unlock');
-                      }
-                    },
-                  ),
-                  _ActionTile(
-                    icon: Icons.delete_forever,
-                    title: '删除实例',
-                    subtitle: '不可恢复',
-                    color: Colors.red,
-                    onTap: () async {
-                      Navigator.pop(context);
-                      await _openDelete(context, item);
-                    },
-                  ),
-                ],
+              const Divider(),
+              LayoutBuilder(
+                builder: (context, box) {
+                  final width =
+                      box.maxWidth >= 300 &&
+                          MediaQuery.textScalerOf(context).scale(14) <= 16
+                      ? box.maxWidth / 2
+                      : box.maxWidth;
+                  return Wrap(
+                    children: [
+                      for (final (icon, title) in [
+                        (Icons.dns_outlined, '实例详情'),
+                        (Icons.login, '登录面板'),
+                        (Icons.refresh, '刷新实例'),
+                        (Icons.event_outlined, '调整到期时间'),
+                        (Icons.edit_outlined, '编辑记录'),
+                        (Icons.tune, '变更配置'),
+                        (Icons.flag_outlined, '管理状态'),
+                        (Icons.more_time, '紧急续费'),
+                        if (locked)
+                          (Icons.lock_open, '解锁实例')
+                        else
+                          (Icons.lock_outline, '锁定实例'),
+                        (Icons.delete_outline, '删除实例'),
+                      ])
+                        SizedBox(
+                          width: width,
+                          child: InkWell(
+                            onTap: () => Navigator.pop(ctx, title),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 17,
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    icon,
+                                    size: 19,
+                                    color: title == '删除实例' ? danger : blue,
+                                  ),
+                                  const SizedBox(width: 9),
+                                  Expanded(
+                                    child: Text(
+                                      title,
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        color: title == '删除实例' ? danger : ink,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  );
+                },
               ),
             ],
           ),
         ),
       ),
     );
+    if (!context.mounted || choice == null) return;
+    switch (choice) {
+      case '实例详情':
+        await _detail(context);
+      case '登录面板':
+        await _openPanel(context, item);
+      case '刷新实例':
+        await onAction(item, 'refresh');
+      case '调整到期时间':
+        await _openExpire(context, item);
+      case '编辑记录':
+        await _openEdit(context, item);
+      case '变更配置':
+        await _openResize(context, item);
+      case '管理状态':
+        await _openStatus(context, item);
+      case '删除实例':
+        await _openDelete(context, item);
+      default:
+        final action = const {
+          '紧急续费': 'emergency',
+          '锁定实例': 'lock',
+          '解锁实例': 'unlock',
+        }[choice];
+        if (action != null &&
+            await confirmAction(
+              context,
+              choice,
+              '确认对实例 #${item.id}（${item.name}）执行$choice吗？',
+              destructive: action == 'lock',
+            )) {
+          await onAction(item, action);
+        }
+    }
+  }
+
+  Future<void> _detail(BuildContext context) async {
+    await Navigator.of(
+      context,
+    ).push(MaterialPageRoute(builder: (_) => VPSDetailScreen(vpsId: item.id)));
+    if (context.mounted) await afterDetail();
   }
 
   @override
-  Widget build(BuildContext context) {
-    final statusChip = _StatusChip(
-      label: _statusLabel(item.status),
-      color: _statusColor(item.status),
-    );
-    final adminChip = _StatusChip(
-      label: _adminStatusLabel(item.adminStatus),
-      color: _adminStatusColor(item.adminStatus),
-    );
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(16),
-        onTap: () => _openActionSheet(context, item, onAction),
-        child: Container(
-          margin: const EdgeInsets.only(bottom: 12),
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: colorScheme.surface,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-              color: colorScheme.outlineVariant.withOpacity(0.5),
-            ),
-            boxShadow: [
-              BoxShadow(
-                color: colorScheme.shadow.withOpacity(0.08),
-                blurRadius: 14,
-                offset: const Offset(0, 6),
-              ),
-            ],
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: colorScheme.primary.withOpacity(0.1),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Icon(Icons.dns, color: colorScheme.primary),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '实例 #${item.id}',
-                          style: theme.textTheme.titleSmall?.copyWith(
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          '用户 ${item.username ?? item.userId}',
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: colorScheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.more_horiz),
-                    onPressed: () => _openActionSheet(context, item, onAction),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                children: [statusChip, adminChip],
-              ),
-              const SizedBox(height: 10),
-              Container(
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFF8FAFD),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Column(
-                  children: [
-                    Row(
-                      children: [
-                        Icon(
-                          Icons.place_outlined,
-                          size: 16,
-                          color: colorScheme.onSurfaceVariant,
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            '${item.region.isEmpty ? '-' : item.region} · ${item.packageName.isEmpty ? '-' : item.packageName}',
-                            style: theme.textTheme.bodySmall,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 6),
-                    Row(
-                      children: [
-                        Icon(
-                          Icons.tune_rounded,
-                          size: 16,
-                          color: colorScheme.onSurfaceVariant,
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            '${item.cpu}C / ${item.memoryGb}G / ${item.diskGb}G / ${item.bandwidthMbps}Mbps',
-                            style: theme.textTheme.bodySmall,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 6),
-                    Row(
-                      children: [
-                        Icon(
-                          Icons.payments_outlined,
-                          size: 16,
-                          color: colorScheme.onSurfaceVariant,
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            '月费 ￥${item.monthlyPrice.toStringAsFixed(2)} · 到期 ${_formatLocal(item.expireAt)}',
-                            style: theme.textTheme.bodySmall,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: () => _openPanel(context, item),
-                      icon: const Icon(Icons.login, size: 16),
-                      label: const Text('登录面板'),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: () => onAction(item, 'refresh'),
-                      icon: const Icon(Icons.refresh, size: 16),
-                      label: const Text('刷新实例'),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
+  Widget build(BuildContext context) => RecordCard(
+    title: item.name.isEmpty ? '实例 #${item.id}' : item.name,
+    status: Tag(_statusLabel(item.status), color: _statusColor(item.status)),
+    leading: const Icon(Icons.dns_outlined, color: blue),
+    tap: () => _detail(context),
+    content: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '实例 #${item.id}  ·  ${item.username ?? "用户"}（ID ${item.userId}）',
+          style: secondary,
         ),
+        if (item.adminStatus.isNotEmpty && item.adminStatus != 'normal')
+          Tag(
+            _adminStatusLabel(item.adminStatus),
+            color: _adminStatusColor(item.adminStatus),
+          ),
+        if (item.ip.isNotEmpty) InfoLine('公网 IP', item.ip, copy: true),
+        InfoLine(
+          '地域套餐',
+          [
+            item.region,
+            item.packageName,
+          ].where((v) => v.isNotEmpty).join(' · '),
+        ),
+        Text(
+          '${item.cpu} 核  /  ${item.memoryGb} GB  /  ${item.diskGb} GB  /  ${item.bandwidthMbps} Mbps',
+          style: secondary,
+        ),
+        const SizedBox(height: 9),
+        Text(
+          '¥${item.monthlyPrice.toStringAsFixed(2)} / 月　${_formatLocal(item.expireAt)} 到期',
+          style: caption,
+        ),
+        if (DateTime.tryParse(item.expireAt)?.isBefore(DateTime.now()) == true)
+          const Tag('已到期', color: danger),
+      ],
+    ),
+    actions: [
+      TextButton(onPressed: () => _actions(context), child: const Text('更多操作')),
+      OutlinedButton(
+        onPressed: () => _openPanel(context, item),
+        child: const Text('登录面板'),
       ),
-    );
-  }
+      FilledButton(onPressed: () => _detail(context), child: const Text('详情')),
+    ],
+  );
 
   Future<void> _openStatus(BuildContext context, VpsItem item) async {
     String status = item.adminStatus.isNotEmpty ? item.adminStatus : 'normal';
@@ -965,7 +815,14 @@ class _VpsTile extends StatelessWidget {
         return ok;
       }
 
-      if (item.userRole == 'admin') {
+      // Role is not included in the batch identity response. Only panel
+      // navigation needs it, so resolve it here instead of for every row.
+      final profile = await client.getJson(
+        '/admin/api/v1/users/${item.userId}',
+      );
+      if (!context.mounted) return;
+      final user = profile['user'] ?? profile['data'] ?? profile;
+      if (user['role'] == 'admin') {
         if (item.panelUrlCache.isEmpty) {
           final detail = await client.getJson('/admin/api/v1/vps/${item.id}');
           final data = detail['vps'] is Map<String, dynamic>
@@ -1032,8 +889,8 @@ class VpsItem {
   final int id;
   final int userId;
   String? username;
-  String? userRole;
   final int packageId;
+  final String name, ip;
   final String region;
   final String packageName;
   final double monthlyPrice;
@@ -1057,6 +914,8 @@ class VpsItem {
   String deleteReason = '';
 
   VpsItem({
+    this.name = "",
+    this.ip = "",
     required this.id,
     required this.userId,
     required this.region,
@@ -1075,7 +934,6 @@ class VpsItem {
     required this.automationState,
     required this.packageId,
     this.username,
-    this.userRole,
     this.panelUrlCache = '',
   });
 
@@ -1086,6 +944,8 @@ class VpsItem {
       json['status']?.toString() ?? '',
     );
     return VpsItem(
+      name: _asString(json['name']),
+      ip: _asString(json['ip'] ?? json['public_ip'] ?? json['ipv4']),
       id: json['id'] as int? ?? 0,
       userId: json['user_id'] as int? ?? 0,
       region: json['region'] as String? ?? '',
@@ -1691,208 +1551,6 @@ double _asDouble(dynamic value) {
 
 String _asString(dynamic value) => value?.toString() ?? '';
 
-class _StatusTabs extends StatelessWidget {
-  final String value;
-  final ValueChanged<String> onChanged;
-
-  const _StatusTabs({required this.value, required this.onChanged});
-
-  @override
-  Widget build(BuildContext context) {
-    final tabs = const [
-      {'label': 'normal', 'value': 'normal'},
-      {'label': 'abuse', 'value': 'abuse'},
-      {'label': 'fraud', 'value': 'fraud'},
-      {'label': 'locked', 'value': 'locked'},
-    ];
-    return SizedBox(
-      height: 40,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        itemCount: tabs.length + 1,
-        separatorBuilder: (_, __) => const SizedBox(width: 8),
-        itemBuilder: (context, index) {
-          if (index == 0) {
-            return _StatusFilterChip(
-              label: '全部',
-              selected: value.isEmpty,
-              onTap: () => onChanged(''),
-            );
-          }
-          final t = tabs[index - 1];
-          return _StatusFilterChip(
-            label: t['label']!,
-            selected: value == t['value'],
-            onTap: () => onChanged(t['value']!),
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _VpsStatsStrip extends StatelessWidget {
-  final List<VpsItem> items;
-
-  const _VpsStatsStrip({required this.items});
-
-  @override
-  Widget build(BuildContext context) {
-    int c(Set<String> s) => items.where((e) => s.contains(e.status)).length;
-    final cards = [
-      (
-        '当前页',
-        '${items.length}',
-        const Color(0xFF1E88E5),
-        Icons.inventory_2_outlined,
-      ),
-      (
-        '运行中',
-        '${c({'running'})}',
-        const Color(0xFF00A68C),
-        Icons.play_circle_outline,
-      ),
-      (
-        '处理中',
-        '${c({'provisioning', 'reinstalling', 'deleting'})}',
-        const Color(0xFFEF6C00),
-        Icons.hourglass_top,
-      ),
-      (
-        '异常',
-        '${c({'failed', 'reinstall_failed', 'locked', 'stopped'})}',
-        const Color(0xFFD32F2F),
-        Icons.error_outline,
-      ),
-    ];
-    return SizedBox(
-      height: 82,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        itemCount: cards.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 8),
-        itemBuilder: (context, i) {
-          final c = cards[i];
-          return Container(
-            width: 124,
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: const Color(0xFFE2E8F0)),
-              boxShadow: [
-                BoxShadow(
-                  color: c.$3.withOpacity(0.08),
-                  blurRadius: 10,
-                  offset: const Offset(0, 4),
-                ),
-              ],
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Icon(c.$4, size: 16, color: c.$3),
-                const SizedBox(height: 6),
-                Text(
-                  c.$2,
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w800,
-                    color: c.$3,
-                  ),
-                ),
-                Text(
-                  c.$1,
-                  style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
-                ),
-              ],
-            ),
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _StatusFilterChip extends StatelessWidget {
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  const _StatusFilterChip({
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final bgColor = selected
-        ? colorScheme.primaryContainer.withOpacity(0.7)
-        : colorScheme.surface;
-    final borderColor = selected
-        ? colorScheme.primary
-        : colorScheme.outlineVariant.withOpacity(0.7);
-    final textColor = selected ? colorScheme.primary : colorScheme.onSurface;
-
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(12),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            color: bgColor,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: borderColor),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (selected) ...[
-                Icon(Icons.check_rounded, size: 16, color: textColor),
-                const SizedBox(width: 6),
-              ],
-              Text(
-                label,
-                style: TextStyle(color: textColor, fontWeight: FontWeight.w600),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _StatusChip extends StatelessWidget {
-  final String label;
-  final Color color;
-
-  const _StatusChip({required this.label, required this.color});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withOpacity(0.12),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(
-          color: color,
-          fontSize: 12,
-          fontWeight: FontWeight.w600,
-        ),
-      ),
-    );
-  }
-}
-
 String _statusLabel(String status) {
   switch (status) {
     case 'running':
@@ -1919,18 +1577,18 @@ String _statusLabel(String status) {
 Color _statusColor(String status) {
   switch (status) {
     case 'running':
-      return const Color(0xFF00A68C);
+      return const Color(0xFF00875A);
     case 'stopped':
       return const Color(0xFF546E7A);
     case 'provisioning':
     case 'reinstalling':
     case 'deleting':
-      return const Color(0xFF1E88E5);
+      return const Color(0xFF0052D9);
     case 'reinstall_failed':
     case 'failed':
-      return const Color(0xFFD32F2F);
+      return const Color(0xFFC13430);
     case 'locked':
-      return const Color(0xFFEF6C00);
+      return const Color(0xFFB95400);
     default:
       return Colors.black54;
   }
@@ -1954,129 +1612,15 @@ String _adminStatusLabel(String status) {
 Color _adminStatusColor(String status) {
   switch (status) {
     case 'normal':
-      return const Color(0xFF00A68C);
+      return const Color(0xFF00875A);
     case 'abuse':
-      return const Color(0xFFEF6C00);
+      return const Color(0xFFB95400);
     case 'fraud':
-      return const Color(0xFFD32F2F);
+      return const Color(0xFFC13430);
     case 'locked':
       return const Color(0xFF546E7A);
     default:
       return Colors.black54;
-  }
-}
-
-class _ActionGroup extends StatelessWidget {
-  final String title;
-  final List<Widget> children;
-
-  const _ActionGroup({required this.title, required this.children});
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          title,
-          style: Theme.of(
-            context,
-          ).textTheme.bodySmall?.copyWith(color: Colors.black54),
-        ),
-        const SizedBox(height: 6),
-        ...children,
-      ],
-    );
-  }
-}
-
-class _ActionTile extends StatelessWidget {
-  final IconData icon;
-  final String title;
-  final String subtitle;
-  final VoidCallback onTap;
-  final Color? color;
-
-  const _ActionTile({
-    required this.icon,
-    required this.title,
-    required this.subtitle,
-    required this.onTap,
-    this.color,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final tint = color ?? Theme.of(context).colorScheme.primary;
-    return ListTile(
-      contentPadding: EdgeInsets.zero,
-      leading: CircleAvatar(
-        backgroundColor: tint.withOpacity(0.12),
-        child: Icon(icon, color: tint),
-      ),
-      title: Text(title),
-      subtitle: Text(subtitle),
-      onTap: onTap,
-    );
-  }
-}
-
-Future<bool> _confirm(
-  BuildContext context,
-  String title,
-  String message,
-) async {
-  final ok = await showDialog<bool>(
-    context: context,
-    builder: (context) => AlertDialog(
-      title: Text(title),
-      content: Text(message),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context, false),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(context, true),
-          child: const Text('确认'),
-        ),
-      ],
-    ),
-  );
-  return ok == true;
-}
-
-class _PaginationBar extends StatelessWidget {
-  final int page;
-  final int pageSize;
-  final int total;
-  final VoidCallback? onPrev;
-  final VoidCallback? onNext;
-
-  const _PaginationBar({
-    required this.page,
-    required this.pageSize,
-    required this.total,
-    this.onPrev,
-    this.onNext,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final totalPages = (total / pageSize).ceil();
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        Text('第 $page / $totalPages 页 · 共 $total 条'),
-        Row(
-          children: [
-            OutlinedButton(onPressed: onPrev, child: const Text('上一页')),
-            const SizedBox(width: 8),
-            OutlinedButton(onPressed: onNext, child: const Text('下一页')),
-          ],
-        ),
-      ],
-    );
   }
 }
 
