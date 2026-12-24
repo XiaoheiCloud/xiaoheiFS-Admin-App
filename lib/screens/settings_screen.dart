@@ -25,6 +25,9 @@ class _SettingsState extends State<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     final groups = _buildGroups();
+    final showProfile = '个人资料设置 密码 安全'.contains(query);
+    final showUpdates =
+        UpdateTile.isSupported && '关于与更新 检查更新 版本'.contains(query);
     final state = context.watch<AppState>();
     final matches = [
       for (final g in groups)
@@ -54,7 +57,7 @@ class _SettingsState extends State<SettingsScreen> {
             color: Colors.white,
             child: Column(
               children: [
-                if ('个人资料设置 密码 安全'.contains(query))
+                if (showProfile)
                   ListTile(
                     leading: const Icon(Icons.person_outline, color: blue),
                     title: const Text('个人资料设置'),
@@ -66,7 +69,6 @@ class _SettingsState extends State<SettingsScreen> {
                       ),
                     ),
                   ),
-                if ('关于与更新 检查更新 版本'.contains(query)) const UpdateTile(),
                 if (query.isEmpty)
                   for (final g in groups) ...[
                     const Divider(height: 1, indent: 16),
@@ -88,13 +90,17 @@ class _SettingsState extends State<SettingsScreen> {
                       ),
                     ),
                   ]
-                else if (matches.isEmpty && !'个人资料设置 密码 安全'.contains(query))
+                else if (matches.isEmpty && !showProfile && !showUpdates)
                   const Padding(
                     padding: EdgeInsets.all(28),
                     child: Text('未找到设置项', style: secondary),
                   )
                 else
                   for (final item in matches) _SettingTile(item),
+                if (showUpdates) ...[
+                  if (query.isEmpty) const Divider(height: 1, indent: 16),
+                  const UpdateTile(),
+                ],
               ],
             ),
           ),

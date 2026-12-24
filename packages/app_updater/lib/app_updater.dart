@@ -368,25 +368,33 @@ class _GateState extends State<UpdateGate> with WidgetsBindingObserver {
 }
 
 class UpdateIcon extends StatelessWidget {
-  const UpdateIcon(this.icon, {super.key});
+  const UpdateIcon(this.icon, {super.key, this.color});
+  final Color? color;
   final IconData icon;
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: _updates,
-    builder: (_, _) =>
-        Badge(isLabelVisible: _updates.available, child: Icon(icon)),
+    builder: (_, _) => Badge(
+      isLabelVisible: _updates.available,
+      child: Icon(icon, color: color),
+    ),
   );
 }
 
 class UpdateTile extends StatelessWidget {
   const UpdateTile({super.key});
+  static bool get isSupported =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
   @override
-  Widget build(BuildContext context) =>
-      kIsWeb || defaultTargetPlatform != TargetPlatform.android
+  Widget build(BuildContext context) => !isSupported
       ? const SizedBox.shrink()
       : ListTile(
           tileColor: Theme.of(context).cardColor,
-          leading: const UpdateIcon(Icons.info_outline),
+          leading: UpdateIcon(
+            Icons.info_outline,
+            color: Theme.of(context).colorScheme.primary,
+          ),
           title: const Text('关于与更新'),
           trailing: const Icon(Icons.chevron_right),
           onTap: () => Navigator.of(

@@ -406,6 +406,43 @@ void main() {
     expect(client.calls.length, 1);
     expect(result.items, isEmpty);
   });
+  testWidgets('about is the last blue settings entry and remains searchable', (
+    tester,
+  ) async {
+    await boot(tester);
+    await tester.tap(find.byTooltip('管理设置'));
+    await tester.pumpAndSettle();
+    final about = find.text('关于与更新');
+    final tiles = find.byType(ListTile);
+    expect(
+      tester.widget<ListTile>(tiles.last).title,
+      isA<Text>().having((t) => t.data, 'label', '关于与更新'),
+    );
+    await tester.ensureVisible(about);
+    await tester.pumpAndSettle();
+    final icon = find.descendant(
+      of: tiles.last,
+      matching: find.byIcon(Icons.info_outline),
+    );
+    expect(
+      tester.widget<Icon>(icon).color,
+      Theme.of(tester.element(icon)).colorScheme.primary,
+    );
+    expect(
+      find.ancestor(of: icon, matching: find.byType(Badge)),
+      findsOneWidget,
+    );
+    await tester.drag(about, const Offset(0, 650));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).last, '关于');
+    await tester.pumpAndSettle();
+    expect(about, findsOneWidget);
+    expect(find.text('未找到设置项'), findsNothing);
+    await tap(tester, '关于与更新');
+    expect(find.text('检查更新'), findsOneWidget);
+    await finish(tester);
+  });
+
   testWidgets('settings search goes directly to the requested screen', (
     tester,
   ) async {
