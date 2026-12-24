@@ -37,3 +37,5 @@ Android 在“关于与更新”中检查版本。正式版默认 Release，首�
 若两项签名密钥均未配置，标签工作流仅接受已经发布到对应 CNB 版本的签名文件。由保管私钥的构建机设置上述环境变量与 RELEASE_TAG，执行 python3 release/package_release.py，再设置 GITHUB_REPOSITORY 并执行 python3 release/publish.py --mirror。需事先构建对应版本的 ARM64 APK，并安装 Android Build Tools 36.0.0、Python 3.11+、cryptography 43+ 和 requests。上传完成后再推送相同版本的 Git 标签。
 
 GitHub Actions 会比对仓库、标签、应用、通道、版本、最低兼容版本，校验固定的清单公钥、APK 大小、摘要及签名证书，再分发同一份文件。校验失败则停止。私钥丢失将影响后续更新，请妥善离线保管。
+
+如标签对应的工作流需要修复，保留 Git 标签，修复后在 main 更新 release/promote.json 的 tag 以恢复离线签名包同步，也可以在 main 手动运行 Signed Android release。同步前会对照标签检查应用源码和配置，不能用此操作更换已经公开的版本。
