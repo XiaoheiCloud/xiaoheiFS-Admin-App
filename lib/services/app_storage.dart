@@ -1,4 +1,4 @@
-﻿import 'dart:convert';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -36,8 +36,9 @@ class AppStorage {
     final token = prefs.getString(_keyToken);
     final refreshToken = prefs.getString(_keyRefreshToken);
     final expiresRaw = prefs.getString(_keyTokenExpiresAt);
-    final tokenExpiresAt =
-        expiresRaw == null ? null : DateTime.tryParse(expiresRaw);
+    final tokenExpiresAt = expiresRaw == null
+        ? null
+        : DateTime.tryParse(expiresRaw);
     if (apiUrl == null || apiUrl.isEmpty) {
       return null;
     }
@@ -108,7 +109,11 @@ class AppStorage {
         await prefs.remove(_keyEmail);
       }
     } catch (_) {}
-    await _saveToFile(session);
+    try {
+      await _saveToFile(session);
+    } catch (_) {
+      /* Preferences are the primary store. */
+    }
   }
 
   Future<void> clearSession() async {
@@ -131,7 +136,8 @@ class AppStorage {
   }
 
   Future<String> loadAdminPath() async =>
-      (await SharedPreferences.getInstance()).getString('admin_path') ?? 'admin';
+      (await SharedPreferences.getInstance()).getString('admin_path') ??
+      'admin';
 
   Future<void> saveAdminPath(String path) async {
     await (await SharedPreferences.getInstance()).setString('admin_path', path);
@@ -196,11 +202,14 @@ Future<Session?> _loadFromFile() async {
     final token = decoded['token'] as String?;
     final refreshToken = decoded['refresh_token'] as String?;
     final expiresRaw = decoded['token_expires_at'] as String?;
-    final tokenExpiresAt =
-        expiresRaw == null ? null : DateTime.tryParse(expiresRaw);
+    final tokenExpiresAt = expiresRaw == null
+        ? null
+        : DateTime.tryParse(expiresRaw);
     final apiKey = decoded['api_key'] as String?;
     if (authType == 'password' && (token == null || token.isEmpty)) return null;
-    if (authType == 'api_key' && (apiKey == null || apiKey.isEmpty)) return null;
+    if (authType == 'api_key' && (apiKey == null || apiKey.isEmpty)) {
+      return null;
+    }
     return Session(
       apiUrl: apiUrl,
       apiKey: apiKey,

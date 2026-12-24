@@ -1,3 +1,5 @@
+import '../widgets/live_refresh.dart';
+import '../widgets/console.dart';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -42,7 +44,7 @@ class _OrderDetailScreenState extends State<OrderDetailScreen>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _load();
+    if (_future == null) _load();
   }
 
   @override
@@ -65,7 +67,7 @@ class _OrderDetailScreenState extends State<OrderDetailScreen>
           } catch (e) {
             return {'_error': e.toString()};
           }
-        });
+        }, onError: (Object _) => null);
         _catalogFuture ??= _loadCatalog(client);
       });
       if (animate) {
@@ -95,8 +97,34 @@ class _OrderDetailScreenState extends State<OrderDetailScreen>
     );
   }
 
+  Future<void> _syncStatus() async {
+    final client = context.read<AppState>().apiClient;
+    final current = _future;
+    if (client == null || current == null || _busy) return;
+    try {
+      final previous = await current;
+      if (!mounted || _busy || current != _future) return;
+      final next = await client.getJson(
+        '/admin/api/v1/orders/${widget.orderId}',
+      );
+      if (!mounted || _busy || current != _future || next['order'] is! Map) {
+        return;
+      }
+      if (jsonEncode(next) != jsonEncode(previous)) {
+        setState(() {
+          _future = Future.value(next);
+        });
+      }
+    } catch (_) {
+      /* Keep the last successful snapshot on temporary failures. */
+    }
+  }
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      LiveRefresh(refresh: _syncStatus, child: _page(context));
+
+  Widget _page(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
 
@@ -108,8 +136,10 @@ class _OrderDetailScreenState extends State<OrderDetailScreen>
       child: FutureBuilder<Map<String, dynamic>>(
         future: _future,
         builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
+          if (!snapshot.hasData &&
+              snapshot.connectionState == ConnectionState.waiting) {
             return Scaffold(
+              appBar: AppBar(title: const Text('订单详情')),
               body: Center(
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
@@ -129,12 +159,8 @@ class _OrderDetailScreenState extends State<OrderDetailScreen>
           }
           if (snapshot.hasError) {
             return Scaffold(
-              backgroundColor: colorScheme.surface,
-              appBar: AppBar(
-                title: const Text('订单详情'),
-                backgroundColor: colorScheme.surface,
-                elevation: 0,
-              ),
+              backgroundColor: canvas,
+              appBar: AppBar(title: const Text('订单详情'), elevation: 0),
               body: Center(
                 child: Padding(
                   padding: const EdgeInsets.all(10),
@@ -197,7 +223,6 @@ class _OrderDetailScreenState extends State<OrderDetailScreen>
             backgroundColor: colorScheme.surface,
             appBar: AppBar(
               title: const Text('订单详情'),
-              backgroundColor: colorScheme.surface,
               elevation: 0,
               actions: [
                 if (_busy)
@@ -236,6 +261,8 @@ class _OrderDetailScreenState extends State<OrderDetailScreen>
                   ),
                 ),
                 child: _ActionBar(
+                  canReview:
+                      order["can_review"] ?? (status == "pending_review"),
                   busy: _busy,
                   status: status,
                   onApprove: () => _perform(
@@ -269,7 +296,7 @@ class _OrderDetailScreenState extends State<OrderDetailScreen>
                       child: Container(
                         decoration: BoxDecoration(
                           color: colorScheme.surface,
-                          borderRadius: BorderRadius.circular(10),
+                          borderRadius: BorderRadius.circular(3),
                           border: Border.all(
                             color: colorScheme.outlineVariant.withOpacity(0.5),
                           ),
@@ -280,7 +307,7 @@ class _OrderDetailScreenState extends State<OrderDetailScreen>
                           indicatorColor: colorScheme.primary,
                           indicatorSize: TabBarIndicatorSize.tab,
                           labelStyle: const TextStyle(
-                            fontSize: 11,
+                            fontSize: 13,
                             fontWeight: FontWeight.w600,
                           ),
                           unselectedLabelStyle: const TextStyle(fontSize: 11),
@@ -415,6 +442,22 @@ class _OrderDetailScreenState extends State<OrderDetailScreen>
     Map<String, dynamic>? body,
   }) async {
     if (_busy) return;
+    if (!path.endsWith('/reject')) {
+      final title = method == _ActionMethod.delete
+          ? '删除订单'
+          : path.endsWith('/approve')
+          ? '通过审核'
+          : '重试开通';
+      if (!await confirmAction(
+            context,
+            title,
+            '确认对订单 #${widget.orderId} 执行$title吗？',
+            destructive: method == _ActionMethod.delete,
+          ) ||
+          !mounted) {
+        return;
+      }
+    }
     setState(() => _busy = true);
     try {
       final client = context.read<AppState>().apiClient;
@@ -477,113 +520,34 @@ class _OrderStatusHeader extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-
-    return Container(
-      margin: const EdgeInsets.fromLTRB(16, 6, 16, 10),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          colors: [
-            statusInfo.color.withOpacity(0.15),
-            statusInfo.color.withOpacity(0.05),
-          ],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: statusInfo.color.withOpacity(0.3), width: 1),
-      ),
-      child: Row(
-        children: [
-          _StatusBadge(icon: statusInfo.icon, color: statusInfo.color),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '订单 #$orderId',
-                  style: theme.textTheme.bodyLarge?.copyWith(
-                    fontWeight: FontWeight.w700,
-                    color: colorScheme.onSurface,
-                    fontSize: 11,
-                  ),
+  Widget build(BuildContext context) => Container(
+    color: Colors.white,
+    padding: const EdgeInsets.fromLTRB(16, 15, 16, 14),
+    margin: const EdgeInsets.only(bottom: 10),
+    child: Row(
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('订单 #$orderId', style: secondary),
+              const SizedBox(height: 6),
+              Text(
+                '$currency  ${double.tryParse("$amount")?.toStringAsFixed(2) ?? "—"}',
+                style: const TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.bold,
                 ),
-                const SizedBox(height: 6),
-                Row(
-                  children: [
-                    _StatusLabel(status: status, statusInfo: statusInfo),
-                    const SizedBox(width: 6),
-                    Text(
-                      '${_money(amount)} $currency',
-                      style: theme.textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.w800,
-                        color: colorScheme.primary,
-                        fontSize: 12,
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ],
           ),
-        ],
-      ),
-    );
-  }
-}
-
-class _StatusBadge extends StatelessWidget {
-  final IconData icon;
-  final Color color;
-
-  const _StatusBadge({required this.icon, required this.color});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(5),
-      decoration: BoxDecoration(
-        color: color.withOpacity(0.2),
-        shape: BoxShape.circle,
-      ),
-      child: Icon(icon, color: color, size: 12),
-    );
-  }
-}
-
-class _StatusLabel extends StatelessWidget {
-  final String status;
-  final _StatusInfo statusInfo;
-
-  const _StatusLabel({required this.status, required this.statusInfo});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      decoration: BoxDecoration(
-        color: statusInfo.color.withOpacity(0.2),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Text(
-        _statusText(status),
-        style: TextStyle(
-          color: statusInfo.color,
-          fontWeight: FontWeight.w700,
-          fontSize: 11,
         ),
-      ),
-    );
-  }
+        Tag(statusInfo.label, color: statusInfo.color),
+      ],
+    ),
+  );
 }
-
-// =============================================================================
-// 订单信息卡片
-// =============================================================================
 
 class _OrderInfoCard extends StatelessWidget {
   final Map<String, dynamic> order;
@@ -604,19 +568,12 @@ class _OrderInfoCard extends StatelessWidget {
     return _InfoCard(
       title: '订单信息',
       icon: Icons.receipt_long_rounded,
-      dense: true,
-      columns: 2,
       lines: [
-        _InfoLine(
-          label: '订单号',
-          value: order['order_no']?.toString() ?? '-',
-          icon: Icons.confirmation_number_rounded,
-        ),
+        _InfoLine(label: '订单号', value: order['order_no']?.toString() ?? '-'),
         _InfoLine(
           label: '状态',
           value: _statusText(status),
           valueColor: statusInfo.color,
-          icon: Icons.info_rounded,
         ),
         _InfoLine(
           label: '金额',
@@ -624,32 +581,23 @@ class _OrderInfoCard extends StatelessWidget {
               '${_money(order['total_amount'])} ${order['currency'] ?? 'CNY'}',
           valueColor: colorScheme.primary,
           valueBold: true,
-          icon: Icons.payments_rounded,
         ),
         _InfoLine(
           label: '创建时间',
           value: _formatLocal(order['created_at']?.toString() ?? ''),
-          icon: Icons.access_time_rounded,
         ),
         if (order['approved_by'] != null)
-          _InfoLine(
-            label: '审核人',
-            value: order['approved_by'].toString(),
-            icon: Icons.person_rounded,
-          ),
+          _InfoLine(label: '审核人', value: order['approved_by'].toString()),
         if (order['approved_at'] != null)
           _InfoLine(
             label: '审核时间',
             value: _formatLocal(order['approved_at'].toString()),
-            icon: Icons.event_available_rounded,
           ),
         if ((order['rejected_reason'] ?? '').toString().isNotEmpty)
           _InfoLine(
             label: '驳回原因',
             value: order['rejected_reason'].toString(),
             valueColor: colorScheme.error,
-            icon: Icons.cancel_rounded,
-            fullWidth: true,
           ),
       ],
     );
@@ -682,51 +630,26 @@ class _UserInfoCard extends StatelessWidget {
         final err = raw['_error']?.toString();
         final qq = (user['qq'] ?? '').toString();
         final baseUrl = context.read<AppState>().apiClient?.baseUrl ?? '';
-        final avatarUrl = _resolveAvatar(
-          user['avatar_url'] ?? user['avatar'],
-          qq,
-          baseUrl,
-        );
-
+        final avatarUrl = userPhoto(baseUrl, user);
         return _InfoCard(
           title: '用户信息',
           icon: Icons.person_rounded,
-          leading: _Avatar(url: avatarUrl, radius: 14),
-          dense: true,
-          columns: 2,
+          leading: AccountPhoto(
+            url: avatarUrl,
+            radius: 16,
+            name: user['username']?.toString() ?? '',
+          ),
           lines: [
-            _InfoLine(
-              label: '用户ID',
-              value: orderId.toString(),
-              icon: Icons.tag_rounded,
-            ),
-            _InfoLine(
-              label: '用户名',
-              value: user['username']?.toString() ?? '-',
-              icon: Icons.person_rounded,
-            ),
-            _InfoLine(
-              label: '邮箱',
-              value: user['email']?.toString() ?? '-',
-              icon: Icons.email_rounded,
-            ),
-            _InfoLine(
-              label: '手机号',
-              value: user['phone']?.toString() ?? '-',
-              icon: Icons.phone_rounded,
-            ),
-            _InfoLine(
-              label: 'QQ',
-              value: qq.isEmpty ? '-' : qq,
-              icon: Icons.chat_rounded,
-            ),
+            _InfoLine(label: '用户ID', value: (user['id'] ?? orderId).toString()),
+            _InfoLine(label: '用户名', value: user['username']?.toString() ?? '-'),
+            _InfoLine(label: '邮箱', value: user['email']?.toString() ?? '-'),
+            _InfoLine(label: '手机号', value: user['phone']?.toString() ?? '-'),
+            _InfoLine(label: 'QQ', value: qq.isEmpty ? '-' : qq),
             if (err != null)
               _InfoLine(
                 label: '错误',
                 value: '用户信息加载失败：$err',
                 valueColor: colorScheme.error,
-                icon: Icons.error_outline_rounded,
-                fullWidth: true,
               ),
           ],
         );
@@ -742,6 +665,7 @@ class _UserInfoCard extends StatelessWidget {
 enum _ActionMethod { post, delete }
 
 class _ActionBar extends StatelessWidget {
+  final bool canReview;
   final bool busy;
   final String status;
   final VoidCallback onApprove;
@@ -750,6 +674,7 @@ class _ActionBar extends StatelessWidget {
   final VoidCallback onDelete;
 
   const _ActionBar({
+    required this.canReview,
     required this.busy,
     required this.status,
     required this.onApprove,
@@ -760,161 +685,32 @@ class _ActionBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final canApprove = status == 'pending_review' || status == 'rejected';
-    final canReject = status == 'pending_review';
-    final canRetry = status == 'failed';
-    final canDelete =
-        status == 'pending_review' ||
-        status == 'rejected' ||
-        status == 'failed' ||
-        status == 'canceled';
-    final isDisabled = status == 'active' || status == 'completed';
-
-    return Container(
-      padding: const EdgeInsets.all(2),
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surface,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: Theme.of(context).colorScheme.outlineVariant.withOpacity(0.5),
-          width: 1,
-        ),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: _ActionButton(
-              label: '通过',
-              icon: Icons.check_circle_rounded,
-              isPrimary: true,
-              isDisabled: isDisabled || !canApprove,
-              isLoading: busy && canApprove,
-              onPressed: onApprove,
-            ),
+    if (busy) return const LinearProgressIndicator();
+    return Wrap(
+      alignment: WrapAlignment.end,
+      spacing: 8,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        if ([
+          'pending_review',
+          'rejected',
+          'failed',
+          'canceled',
+        ].contains(status))
+          TextButton(
+            onPressed: onDelete,
+            child: const Text('删除', style: TextStyle(color: danger)),
           ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: _ActionButton(
-              label: '驳回',
-              icon: Icons.cancel_rounded,
-              isDisabled: isDisabled || !canReject,
-              isLoading: busy && canReject,
-              onPressed: onReject,
-            ),
-          ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: _ActionButton(
-              label: '重试',
-              icon: Icons.refresh_rounded,
-              isDisabled: isDisabled || !canRetry,
-              isLoading: busy && canRetry,
-              onPressed: onRetry,
-            ),
-          ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: _ActionButton(
-              label: '删除',
-              icon: Icons.delete_rounded,
-              isDestructive: true,
-              isDisabled: isDisabled || !canDelete,
-              isLoading: busy && canDelete,
-              onPressed: onDelete,
-            ),
-          ),
+        if (['approved', 'failed', 'provisioning'].contains(status))
+          OutlinedButton(onPressed: onRetry, child: const Text('重试开通')),
+        if (canReview) ...[
+          OutlinedButton(onPressed: onReject, child: const Text('驳回')),
+          FilledButton(onPressed: onApprove, child: const Text('通过审核')),
         ],
-      ),
+      ],
     );
   }
 }
-
-class _ActionButton extends StatelessWidget {
-  final String label;
-  final IconData icon;
-  final bool isPrimary;
-  final bool isDestructive;
-  final bool isDisabled;
-  final bool isLoading;
-  final VoidCallback onPressed;
-
-  const _ActionButton({
-    required this.label,
-    required this.icon,
-    this.isPrimary = false,
-    this.isDestructive = false,
-    this.isDisabled = false,
-    this.isLoading = false,
-    required this.onPressed,
-  });
-
-  Color _bgColor(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    if (isDisabled) return colorScheme.surfaceContainerHighest;
-    if (isDestructive) return colorScheme.errorContainer;
-    if (isPrimary) return colorScheme.primary;
-    return colorScheme.secondaryContainer;
-  }
-
-  Color _textColor(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    if (isDisabled) return colorScheme.onSurface.withOpacity(0.38);
-    if (isDestructive) return colorScheme.error;
-    if (isPrimary) return colorScheme.onPrimary;
-    return colorScheme.onSecondaryContainer;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final bgColor = _bgColor(context);
-    final textColor = _textColor(context);
-
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: isDisabled || isLoading ? null : onPressed,
-        borderRadius: BorderRadius.circular(10),
-        child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 6),
-          decoration: BoxDecoration(
-            color: bgColor,
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (isLoading)
-                SizedBox(
-                  width: 14,
-                  height: 14,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    valueColor: AlwaysStoppedAnimation<Color>(textColor),
-                  ),
-                )
-              else
-                Icon(icon, color: textColor, size: 12),
-              const SizedBox(height: 2),
-              Text(
-                label,
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: textColor,
-                  fontWeight: FontWeight.w600,
-                  fontSize: 11,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-// =============================================================================
-// 驳回对话框
-// =============================================================================
 
 class _RejectDialog extends StatelessWidget {
   final TextEditingController controller;
@@ -927,14 +723,14 @@ class _RejectDialog extends StatelessWidget {
     final colorScheme = theme.colorScheme;
 
     return AlertDialog(
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(3)),
       title: Row(
         children: [
           Container(
             padding: const EdgeInsets.all(4),
             decoration: BoxDecoration(
               color: colorScheme.errorContainer.withOpacity(0.3),
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(3),
             ),
             child: Icon(
               Icons.cancel_rounded,
@@ -951,7 +747,7 @@ class _RejectDialog extends StatelessWidget {
         decoration: InputDecoration(
           hintText: '请输入驳回原因',
           filled: true,
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(3)),
         ),
         maxLines: 3,
       ),
@@ -996,7 +792,7 @@ class _SectionHeader extends StatelessWidget {
           padding: const EdgeInsets.all(4),
           decoration: BoxDecoration(
             color: colorScheme.primaryContainer.withOpacity(0.5),
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(3),
           ),
           child: Icon(icon, size: 12, color: colorScheme.primary),
         ),
@@ -1006,7 +802,7 @@ class _SectionHeader extends StatelessWidget {
           style: theme.textTheme.bodyLarge?.copyWith(
             fontWeight: FontWeight.w700,
             color: colorScheme.onSurface,
-            fontSize: 11,
+            fontSize: 13,
           ),
         ),
         if (count > 0) ...[
@@ -1015,7 +811,7 @@ class _SectionHeader extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
             decoration: BoxDecoration(
               color: colorScheme.primaryContainer.withOpacity(0.5),
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(3),
             ),
             child: Text(
               '$count',
@@ -1040,152 +836,20 @@ class _InfoCard extends StatelessWidget {
   final IconData icon;
   final List<_InfoLine> lines;
   final Widget? leading;
-  final bool dense;
-  final int columns;
 
   const _InfoCard({
     required this.title,
     required this.lines,
     required this.icon,
     this.leading,
-    this.dense = false,
-    this.columns = 1,
   });
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-
-    final headerPadding = dense
-        ? const EdgeInsets.fromLTRB(8, 8, 8, 6)
-        : const EdgeInsets.fromLTRB(10, 10, 10, 8);
-    final contentPadding = dense
-        ? const EdgeInsets.all(8)
-        : const EdgeInsets.all(10);
-
-    return Container(
-      decoration: BoxDecoration(
-        color: colorScheme.surface,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: colorScheme.outlineVariant.withOpacity(0.5),
-          width: 1,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: colorScheme.shadow.withOpacity(0.05),
-            blurRadius: 5,
-            offset: const Offset(0, 2),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // 标题栏
-          Container(
-            padding: headerPadding,
-            decoration: BoxDecoration(
-              color: colorScheme.surfaceContainerHighest.withOpacity(0.4),
-              borderRadius: const BorderRadius.only(
-                topLeft: Radius.circular(16),
-                topRight: Radius.circular(16),
-              ),
-            ),
-            child: Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(5),
-                  decoration: BoxDecoration(
-                    color: colorScheme.primaryContainer.withOpacity(0.5),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Icon(icon, size: 12, color: colorScheme.primary),
-                ),
-                const SizedBox(width: 6),
-                if (leading != null) ...[leading!, const SizedBox(width: 6)],
-                Text(
-                  title,
-                  style: theme.textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.w700,
-                    color: colorScheme.onSurface,
-                    fontSize: 11,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          // 内容
-          Padding(
-            padding: contentPadding,
-            child: columns <= 1
-                ? Column(
-                    children: [
-                      for (var i = 0; i < lines.length; i++) ...[
-                        lines[i],
-                        if (i < lines.length - 1)
-                          Padding(
-                            padding: const EdgeInsets.only(
-                              left: 64,
-                              top: 8,
-                              bottom: 8,
-                            ),
-                            child: Divider(
-                              height: 1,
-                              thickness: 1,
-                              color: colorScheme.outlineVariant.withOpacity(
-                                0.3,
-                              ),
-                            ),
-                          ),
-                      ],
-                    ],
-                  )
-                : LayoutBuilder(
-                    builder: (context, constraints) {
-                      final spacing = 8.0;
-                      final colWidth =
-                          (constraints.maxWidth - spacing * (columns - 1)) /
-                          columns;
-                      final compactLines = lines
-                          .where((line) => !line.fullWidth)
-                          .toList();
-                      final fullLines = lines
-                          .where((line) => line.fullWidth)
-                          .toList();
-
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Wrap(
-                            spacing: spacing,
-                            runSpacing: 6,
-                            children: compactLines
-                                .map(
-                                  (line) =>
-                                      SizedBox(width: colWidth, child: line),
-                                )
-                                .toList(),
-                          ),
-                          if (fullLines.isNotEmpty) ...[
-                            const SizedBox(height: 6),
-                            ...fullLines.map(
-                              (line) => Padding(
-                                padding: const EdgeInsets.only(bottom: 6),
-                                child: line,
-                              ),
-                            ),
-                          ],
-                        ],
-                      );
-                    },
-                  ),
-          ),
-        ],
-      ),
-    );
-  }
+  Widget build(BuildContext context) => Panel(
+    title: title,
+    action: leading ?? Icon(icon, color: blue, size: 19),
+    child: Column(children: lines),
+  );
 }
 
 class _InfoLine extends StatelessWidget {
@@ -1193,66 +857,35 @@ class _InfoLine extends StatelessWidget {
   final String value;
   final Color? valueColor;
   final bool valueBold;
-  final IconData? icon;
-  final bool fullWidth;
 
   const _InfoLine({
     required this.label,
     required this.value,
     this.valueColor,
     this.valueBold = false,
-    this.icon,
-    this.fullWidth = false,
   });
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-
-    return Row(
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 6),
+    child: Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        if (icon != null)
-          Container(
-            padding: const EdgeInsets.all(4),
-            decoration: BoxDecoration(
-              color: colorScheme.surfaceContainerHighest.withOpacity(0.5),
-              borderRadius: BorderRadius.circular(6),
-            ),
-            child: Icon(icon, size: 12, color: colorScheme.onSurfaceVariant),
-          ),
-        if (icon != null) const SizedBox(width: 6),
-        SizedBox(
-          width: icon == null ? 56 : 48,
-          child: Text(
-            label,
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: colorScheme.onSurfaceVariant,
-              fontWeight: FontWeight.w500,
-              fontSize: 11,
-            ),
-          ),
-        ),
-        const SizedBox(width: 6),
+        SizedBox(width: 78, child: Text(label, style: secondary)),
         Expanded(
-          child: Text(
+          child: SelectableText(
             value,
-            style: theme.textTheme.bodyMedium?.copyWith(
-              color: valueColor ?? colorScheme.onSurface,
-              fontWeight: valueBold ? FontWeight.w700 : FontWeight.w500,
-              fontSize: 11,
+            style: TextStyle(
+              fontSize: 14,
+              color: valueColor ?? ink,
+              fontWeight: valueBold ? FontWeight.w600 : FontWeight.normal,
             ),
           ),
         ),
       ],
-    );
-  }
+    ),
+  );
 }
-
-// =============================================================================
-// 空状态
-// =============================================================================
 
 class _EmptyState extends StatelessWidget {
   final IconData icon;
@@ -1269,7 +902,7 @@ class _EmptyState extends StatelessWidget {
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
         color: colorScheme.surfaceContainerHighest.withOpacity(0.3),
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(3),
         border: Border.all(
           color: colorScheme.outlineVariant.withOpacity(0.3),
           width: 1,
@@ -1316,7 +949,7 @@ class _PaymentCard extends StatelessWidget {
       margin: const EdgeInsets.only(bottom: 8),
       decoration: BoxDecoration(
         color: colorScheme.surface,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(3),
         border: Border.all(
           color: colorScheme.outlineVariant.withOpacity(0.5),
           width: 1,
@@ -1340,7 +973,7 @@ class _PaymentCard extends StatelessWidget {
                   padding: const EdgeInsets.all(6),
                   decoration: BoxDecoration(
                     color: colorScheme.primaryContainer.withOpacity(0.5),
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: BorderRadius.circular(3),
                   ),
                   child: Icon(
                     Icons.payment_rounded,
@@ -1373,7 +1006,7 @@ class _PaymentCard extends StatelessWidget {
                           _paymentStatusText(status),
                           style: TextStyle(
                             color: statusColor,
-                            fontSize: 11,
+                            fontSize: 13,
                             fontWeight: FontWeight.w700,
                           ),
                         ),
@@ -1456,7 +1089,7 @@ class _OrderItemCard extends StatelessWidget {
       margin: const EdgeInsets.only(bottom: 8),
       decoration: BoxDecoration(
         color: colorScheme.surface,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(3),
         border: Border.all(
           color: colorScheme.outlineVariant.withOpacity(0.5),
           width: 1,
@@ -1481,7 +1114,7 @@ class _OrderItemCard extends StatelessWidget {
                   padding: const EdgeInsets.all(6),
                   decoration: BoxDecoration(
                     color: colorScheme.secondaryContainer.withOpacity(0.5),
-                    borderRadius: BorderRadius.circular(10),
+                    borderRadius: BorderRadius.circular(3),
                   ),
                   child: Icon(
                     Icons.inventory_2_rounded,
@@ -1607,7 +1240,7 @@ class _DetailRow extends StatelessWidget {
             style: theme.textTheme.bodySmall?.copyWith(
               color: colorScheme.onSurfaceVariant,
               fontWeight: FontWeight.w500,
-              fontSize: 11,
+              fontSize: 13,
             ),
           ),
           Expanded(
@@ -1615,7 +1248,7 @@ class _DetailRow extends StatelessWidget {
               value,
               style: theme.textTheme.bodySmall?.copyWith(
                 color: colorScheme.onSurface,
-                fontSize: 11,
+                fontSize: 13,
                 fontWeight: FontWeight.w500,
               ),
             ),
@@ -1632,151 +1265,63 @@ class _DetailRow extends StatelessWidget {
 
 class _EventTile extends StatelessWidget {
   final Map<String, dynamic> ev;
-
   const _EventTile({required this.ev});
-
   @override
   Widget build(BuildContext context) {
-    final type = ev['type']?.toString() ?? '';
-    final meta = _eventMeta(type);
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-
-    return Container(
-      margin: const EdgeInsets.only(bottom: 6),
-      decoration: BoxDecoration(
-        color: colorScheme.surface,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: colorScheme.outlineVariant.withOpacity(0.5),
-          width: 1,
-        ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(5),
-        child: Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.all(6),
-              decoration: BoxDecoration(
-                color: meta.color.withOpacity(0.12),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Icon(meta.icon, color: meta.color, size: 12),
+    final meta = _eventMeta('${ev['type'] ?? ''}');
+    final description = _eventSummary(ev);
+    return IntrinsicHeight(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(
+            width: 38,
+            child: Column(
+              children: [
+                CircleAvatar(
+                  backgroundColor: meta.color.withValues(alpha: .10),
+                  radius: 15,
+                  child: Icon(meta.icon, size: 17, color: meta.color),
+                ),
+                const Expanded(child: VerticalDivider(color: rule)),
+              ],
             ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    meta.label,
-                    style: theme.textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.w700,
-                      color: colorScheme.onSurface,
-                      fontSize: 11,
-                    ),
-                  ),
-                  if (_eventSummary(ev).isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 2),
-                      child: Text(
-                        _eventSummary(ev),
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: colorScheme.onSurfaceVariant,
-                        ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 15),
+              child: Panel(
+                padding: const EdgeInsets.all(13),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      meta.label,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 15,
                       ),
                     ),
-                ],
+                    const SizedBox(height: 5),
+                    Text(
+                      _formatLocal('${ev['created_at'] ?? ''}'),
+                      style: caption,
+                    ),
+                    if (description.isNotEmpty) ...[
+                      const Divider(height: 20),
+                      SelectableText(description, style: secondary),
+                    ],
+                  ],
+                ),
               ),
             ),
-            Text(
-              _formatTime(ev['created_at']?.toString() ?? ''),
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: colorScheme.onSurfaceVariant,
-                fontFamily: 'monospace',
-              ),
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
 }
-
-// =============================================================================
-// 头像组件
-// =============================================================================
-
-class _Avatar extends StatelessWidget {
-  final String url;
-  final double radius;
-
-  const _Avatar({required this.url, required this.radius});
-
-  @override
-  Widget build(BuildContext context) {
-    final size = radius * 2;
-    final colorScheme = Theme.of(context).colorScheme;
-
-    if (url.isEmpty) {
-      return Container(
-        width: size,
-        height: size,
-        decoration: BoxDecoration(
-          color: colorScheme.primaryContainer.withOpacity(0.3),
-          shape: BoxShape.circle,
-        ),
-        child: Icon(
-          Icons.person_rounded,
-          size: radius,
-          color: colorScheme.primary,
-        ),
-      );
-    }
-    final session = context.read<AppState>().session;
-    final headers = avatarHeaders(
-      token: session?.token,
-      apiKey: session?.apiKey,
-    );
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        border: Border.all(
-          color: colorScheme.outlineVariant.withOpacity(0.5),
-          width: 2,
-        ),
-      ),
-      child: ClipOval(
-        child: Image.network(
-          url,
-          width: size,
-          height: size,
-          fit: BoxFit.cover,
-          headers: headers.isEmpty ? null : headers,
-          errorBuilder: (context, error, stack) {
-            return Container(
-              width: size,
-              height: size,
-              color: colorScheme.primaryContainer.withOpacity(0.3),
-              child: Icon(
-                Icons.person_rounded,
-                size: radius,
-                color: colorScheme.primary,
-              ),
-            );
-          },
-        ),
-      ),
-    );
-  }
-}
-
-// =============================================================================
-// 加载指示器
-// =============================================================================
 
 class _LoadingIndicator extends StatelessWidget {
   final Color color;
@@ -1854,36 +1399,36 @@ _StatusInfo _getStatusInfo(String status) {
       return const _StatusInfo(
         '待支付',
         Icons.schedule_rounded,
-        Color(0xFFEF6C00),
+        Color(0xFFB95400),
       );
     case 'pending_review':
       return const _StatusInfo(
         '待审核',
         Icons.hourglass_top_rounded,
-        Color(0xFFEF6C00),
+        Color(0xFFB95400),
       );
     case 'approved':
       return const _StatusInfo(
         '已通过',
         Icons.check_circle_rounded,
-        Color(0xFF00A68C),
+        Color(0xFF00875A),
       );
     case 'provisioning':
       return const _StatusInfo(
         '开通中',
         Icons.rocket_launch_rounded,
-        Color(0xFF1E88E5),
+        Color(0xFF0052D9),
       );
     case 'active':
       return const _StatusInfo(
         '已完成',
         Icons.verified_rounded,
-        Color(0xFF00A68C),
+        Color(0xFF00875A),
       );
     case 'failed':
-      return const _StatusInfo('失败', Icons.error_rounded, Color(0xFFD32F2F));
+      return const _StatusInfo('失败', Icons.error_rounded, Color(0xFFC13430));
     case 'rejected':
-      return const _StatusInfo('已驳回', Icons.cancel_rounded, Color(0xFFD32F2F));
+      return const _StatusInfo('已驳回', Icons.cancel_rounded, Color(0xFFC13430));
     case 'canceled':
       return const _StatusInfo('已取消', Icons.block_rounded, Color(0xFF757575));
     default:
@@ -1934,15 +1479,15 @@ String _paymentStatusText(String status) {
 Color _getPaymentStatusColor(String status) {
   switch (status) {
     case 'paid':
-      return const Color(0xFF00A68C);
+      return const Color(0xFF00875A);
     case 'approved':
-      return const Color(0xFF00A68C);
+      return const Color(0xFF00875A);
     case 'pending':
-      return const Color(0xFFEF6C00);
+      return const Color(0xFFB95400);
     case 'pending_review':
-      return const Color(0xFFEF6C00);
+      return const Color(0xFFB95400);
     case 'rejected':
-      return const Color(0xFFD32F2F);
+      return const Color(0xFFC13430);
     default:
       return const Color(0xFF546E7A);
   }
@@ -1951,25 +1496,25 @@ Color _getPaymentStatusColor(String status) {
 _EventMeta _eventMeta(String type) {
   switch (type) {
     case 'order.pending_payment':
-      return const _EventMeta('待支付', Icons.schedule, Color(0xFFEF6C00));
+      return const _EventMeta('待支付', Icons.schedule, Color(0xFFB95400));
     case 'order.pending_review':
-      return const _EventMeta('待审核', Icons.hourglass_top, Color(0xFFEF6C00));
+      return const _EventMeta('待审核', Icons.hourglass_top, Color(0xFFB95400));
     case 'order.approved':
     case 'order_approved':
-      return const _EventMeta('已通过', Icons.check_circle, Color(0xFF00A68C));
+      return const _EventMeta('已通过', Icons.check_circle, Color(0xFF00875A));
     case 'order.provisioning':
     case 'provisioning_started':
     case 'provisioning_progress':
-      return const _EventMeta('开通中', Icons.rocket_launch, Color(0xFF1E88E5));
+      return const _EventMeta('开通中', Icons.rocket_launch, Color(0xFF0052D9));
     case 'order.completed':
     case 'provisioning_completed':
-      return const _EventMeta('已完成', Icons.verified, Color(0xFF00A68C));
+      return const _EventMeta('已完成', Icons.verified, Color(0xFF00875A));
     case 'order.failed':
     case 'provisioning_failed':
-      return const _EventMeta('开通失败', Icons.error, Color(0xFFD32F2F));
+      return const _EventMeta('开通失败', Icons.error, Color(0xFFC13430));
     case 'order.rejected':
     case 'order_rejected':
-      return const _EventMeta('已驳回', Icons.cancel, Color(0xFFD32F2F));
+      return const _EventMeta('已驳回', Icons.cancel, Color(0xFFC13430));
     case 'order.canceled':
       return const _EventMeta('已取消', Icons.block, Color(0xFF757575));
     case 'order_created':
@@ -1979,9 +1524,9 @@ _EventMeta _eventMeta(String type) {
     case 'payment_created':
       return const _EventMeta('支付创建', Icons.payments, Color(0xFF2E7D32));
     case 'payment_approved':
-      return const _EventMeta('支付通过', Icons.check_circle, Color(0xFF00A68C));
+      return const _EventMeta('支付通过', Icons.check_circle, Color(0xFF00875A));
     case 'payment_rejected':
-      return const _EventMeta('支付驳回', Icons.cancel, Color(0xFFD32F2F));
+      return const _EventMeta('支付驳回', Icons.cancel, Color(0xFFC13430));
     case 'status_changed':
       return const _EventMeta('状态变更', Icons.sync, Color(0xFF546E7A));
     default:
@@ -2261,14 +1806,6 @@ void _pushDelta(
   }
   final sign = diff > 0 ? '+' : '';
   out.add('$label $sign${_numText(diff)}$unit');
-}
-
-String _resolveAvatar(dynamic avatarValue, String qq, String baseUrl) {
-  return resolveAvatarUrl(
-    baseUrl: baseUrl,
-    qq: qq,
-    avatarUrl: avatarValue?.toString(),
-  );
 }
 
 Future<_Catalog> _loadCatalog(ApiClient client) async {

@@ -50,7 +50,7 @@ class _PermissionsScreenState extends State<PermissionsScreen> {
 
   void _refresh() {
     final client = context.read<AppState>().apiClient;
-    if (client != null) setState(() => _future = _load(client));
+    if (client != null) setState(() { _future = _load(client); });
   }
 
   Future<void> _sync() async {
@@ -70,9 +70,9 @@ class _PermissionsScreenState extends State<PermissionsScreen> {
     return FutureBuilder<List<PermissionItem>>(
       future: _future,
       builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
-          return const Scaffold(
-            body: Center(child: CircularProgressIndicator()),
+        if (!snapshot.hasData&&snapshot.connectionState == ConnectionState.waiting) {
+          return Scaffold(appBar:AppBar(title:const Text('权限列表')),
+            body:const  Center(child: CircularProgressIndicator()),
           );
         }
         if (snapshot.hasError) {
@@ -106,11 +106,11 @@ class _PermissionsScreenState extends State<PermissionsScreen> {
                       padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
                         gradient: const LinearGradient(
-                          colors: [Color(0xFF1E88E5), Color(0xFF42A5F5)],
+                          colors: [Color(0xFF0052D9), Color(0xFF1677FF)],
                           begin: Alignment.topLeft,
                           end: Alignment.bottomRight,
                         ),
-                        borderRadius: BorderRadius.circular(14),
+                        borderRadius: BorderRadius.circular(3),
                       ),
                       child: const Row(
                         children: [
@@ -174,25 +174,25 @@ class _PermissionsScreenState extends State<PermissionsScreen> {
                           padding: const EdgeInsets.all(12),
                           decoration: BoxDecoration(
                             color: Colors.white,
-                            borderRadius: BorderRadius.circular(14),
+                            borderRadius: BorderRadius.circular(3),
                             border: Border.all(color: const Color(0xFFE2E8F0)),
                           ),
                           child: InkWell(
                             onTap: () => _edit(item),
-                            borderRadius: BorderRadius.circular(10),
+                            borderRadius: BorderRadius.circular(3),
                             child: Row(
                               children: [
                                 Container(
                                   padding: const EdgeInsets.all(8),
                                   decoration: BoxDecoration(
                                     color: const Color(
-                                      0xFF1E88E5,
+                                      0xFF0052D9,
                                     ).withOpacity(0.12),
-                                    borderRadius: BorderRadius.circular(10),
+                                    borderRadius: BorderRadius.circular(3),
                                   ),
                                   child: const Icon(
                                     Icons.verified_user_outlined,
-                                    color: Color(0xFF1E88E5),
+                                    color: Color(0xFF0052D9),
                                   ),
                                 ),
                                 const SizedBox(width: 10),

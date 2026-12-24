@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'models/session.dart';
@@ -16,15 +17,42 @@ class AppState extends ChangeNotifier {
   bool get isLoggedIn => _session != null;
   Session? get session => _session;
 
+  ApiClient? _client;
+  Future<AuthTokens?>? _renewal;
+  Future<void> _writes = Future.value();
+  Future<void> _persist(Session? value) => _writes = _writes.then(
+    (_) =>
+        value == null ? _storage.clearSession() : _storage.saveSession(value),
+  );
+  void _reset() {
+    _client?.close();
+    _client?.token = null;
+    _client = null;
+    _renewal = null;
+  }
+
+  @override
+  void dispose() {
+    _reset();
+    super.dispose();
+  }
+
   ApiClient? get apiClient {
     final s = _session;
     if (s == null) return null;
-    return ApiClient(
+    if (_client != null) return _client;
+    late final ApiClient client;
+    client = ApiClient(
       baseUrl: s.apiUrl,
       token: s.token,
       apiKey: s.apiKey,
-      refreshAuth: s.authType == 'password' ? _refreshTokens : null,
+      refreshAuth: s.authType == 'password'
+          ? () => identical(client, _client)
+                ? refreshTokens()
+                : Future.value(null)
+          : null,
     );
+    return _client = client;
   }
 
   Future<void> load() async {
@@ -38,13 +66,14 @@ class AppState extends ChangeNotifier {
     required String apiKey,
     required String username,
   }) async {
+    _reset();
     _session = Session(
       apiUrl: apiUrl,
       apiKey: apiKey,
       username: username,
       authType: 'api_key',
     );
-    await _storage.saveSession(_session!);
+    await _persist(_session);
     notifyListeners();
   }
 
@@ -57,6 +86,7 @@ class AppState extends ChangeNotifier {
     final expiresAt = tokens.expiresIn > 0
         ? DateTime.now().add(Duration(seconds: tokens.expiresIn))
         : null;
+    _reset();
     _session = Session(
       apiUrl: apiUrl,
       token: tokens.accessToken,
@@ -66,13 +96,14 @@ class AppState extends ChangeNotifier {
       email: email,
       authType: 'password',
     );
-    await _storage.saveSession(_session!);
+    await _persist(_session);
     notifyListeners();
   }
 
   Future<void> logout() async {
+    _reset();
     _session = null;
-    await _storage.clearSession();
+    await _persist(null);
     notifyListeners();
   }
 
@@ -86,6 +117,10 @@ class AppState extends ChangeNotifier {
     String? email,
   }) async {
     if (_session == null) return;
+    if ((apiUrl != null && apiUrl != _session!.apiUrl) || apiKey != null) {
+      _reset();
+    }
+    if (token != null) _client?.token = token;
     _session = _session!.copyWith(
       apiUrl: apiUrl,
       username: username,
@@ -95,37 +130,65 @@ class AppState extends ChangeNotifier {
       apiKey: apiKey,
       email: email,
     );
-    await _storage.saveSession(_session!);
+    await _persist(_session);
     notifyListeners();
   }
 
-  Future<AuthTokens?> _refreshTokens() async {
-    final s = _session;
-    if (s == null || s.refreshToken == null || s.refreshToken!.isEmpty) {
-      return null;
+  Future<bool> ensureFresh() async {
+    final s = session;
+    if (s == null) return false;
+    if (s.authType != 'password' || s.refreshToken?.isNotEmpty != true) {
+      return true;
     }
-    final auth = AdminAuthService();
-    try {
-      final tokens = await auth.refresh(
-        apiUrl: s.apiUrl,
-        refreshToken: s.refreshToken!,
-      );
-      if (_session != s) return null;
-      _applyTokens(tokens);
-      return tokens;
-    } catch (_) {
-      return null;
+    if (s.tokenExpiresAt?.isAfter(
+          DateTime.now().add(const Duration(minutes: 2)),
+        ) ==
+        true) {
+      return true;
     }
+    return await refreshTokens() != null;
   }
 
-  void _applyTokens(AuthTokens tokens) {
-    final expiresAt = tokens.expiresIn > 0
-        ? DateTime.now().add(Duration(seconds: tokens.expiresIn))
-        : null;
-    updateProfile(
-      token: tokens.accessToken,
-      refreshToken: tokens.refreshToken,
-      tokenExpiresAt: expiresAt,
-    );
+  Future<AuthTokens?> refreshTokens() {
+    final current = _renewal;
+    if (current != null) return current;
+    late final Future<AuthTokens?> next;
+    next = _renew().whenComplete(() {
+      if (identical(next, _renewal)) _renewal = null;
+    });
+    return _renewal = next;
+  }
+
+  Future<AuthTokens?> _renew() async {
+    final s = _session;
+    if (s == null || s.refreshToken?.isNotEmpty != true) return null;
+    bool current() =>
+        _session?.apiUrl == s.apiUrl &&
+        _session?.refreshToken == s.refreshToken &&
+        _session?.token == s.token;
+    try {
+      final tokens = await AdminAuthService()
+          .refresh(apiUrl: s.apiUrl, refreshToken: s.refreshToken!)
+          .timeout(const Duration(seconds: 15));
+      if (!current() ||
+          tokens.accessToken.isEmpty ||
+          tokens.refreshToken.isEmpty) {
+        return null;
+      }
+      _session = _session!.copyWith(
+        token: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        tokenExpiresAt: DateTime.now().add(Duration(seconds: tokens.expiresIn)),
+      );
+      _client?.token = tokens.accessToken;
+      final updated = _session;
+      await _persist(updated);
+      return _session == updated ? tokens : null;
+    } on RefreshRejected {
+      if (current()) await logout();
+    } catch (_) {
+      /* Keep both credentials during outages. */
+    }
+    return null;
   }
 }

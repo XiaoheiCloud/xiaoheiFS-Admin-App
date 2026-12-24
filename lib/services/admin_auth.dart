@@ -43,6 +43,12 @@ class AdminAuthService {
       },
       body: jsonEncode({'refresh_token': refreshToken}),
     );
+    if (resp.statusCode == 401) {
+      final data = jsonDecode(resp.body);
+      if (data is Map && data['error'] == 'invalid refresh token') {
+        throw RefreshRejected();
+      }
+    }
     return _decodeTokens(resp, '刷新登录失败');
   }
 
@@ -210,3 +216,5 @@ class AuthException implements Exception {
   @override
   String toString() => message;
 }
+
+class RefreshRejected implements Exception {}
