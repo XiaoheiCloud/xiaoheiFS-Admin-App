@@ -1,38 +1,16 @@
-# opensource_adminapp
+# xiaoheiFS Admin App
 
-A new Flutter project.
+小黑云财务独立 Flutter 客户端，使用 Flutter 3.38.9、JDK 17 和 Android SDK 36。
+从 [主仓库](https://github.com/danvei233/xiaoheiFS) 的对应 App 目录迁入，保留原提交作者、时间和说明。
+迁移时移除了本地工具配置、Google 服务配置和构建报告。历史许可与第三方声明继续有效，详见 [LICENSE](LICENSE)。
 
-## Getting Started
+## 本地开发
 
-This project is a starting point for a Flutter application.
-
-A few resources to get you started if this is your first Flutter project:
-
-- [Lab: Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Cookbook: Useful Flutter samples](https://docs.flutter.dev/cookbook)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
-
-## Build with Git Version
-
-Use the root script to build `admin app` with version info derived from Git:
-
-```powershell
-# from d:\proj-netmc\app
-.\build_adminapp_from_git.ps1
+```sh
+flutter pub get
+flutter analyze
+flutter test
+flutter run
 ```
 
-Rules:
-- `build-name` uses latest Git tag (for example `v1.2.0` -> `1.2.0`).
-- `build-number` uses `git rev-list --count HEAD`.
-- If no valid tag is found, `build-name` falls back to `pubspec.yaml` `version`.
-
-More options:
-
-```powershell
-.\build_adminapp_from_git.ps1 -Target appbundle
-.\build_adminapp_from_git.ps1 -SplitPerAbi
-.\build_adminapp_from_git.ps1 -DryRun
-```
+安装前检查包名与证书。开发环境默认使用测试签名，不能作为线上更新包。
