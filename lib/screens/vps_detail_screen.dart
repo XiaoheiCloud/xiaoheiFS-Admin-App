@@ -1,3 +1,4 @@
+import 'catalog/provider_options.dart';
 import '../widgets/live_refresh.dart';
 import '../widgets/console.dart';
 import 'package:flutter/material.dart';
@@ -79,6 +80,16 @@ class _VPSDetailScreenState extends State<VPSDetailScreen> {
           final locked =
               field('admin_status') == 'locked' || field('status') == 'locked';
           final status = field('status');
+          final access = optionsMap(data['access_info']);
+          final ip =
+              access['remote_ip'] ??
+              access['ip'] ??
+              access['public_ip'] ??
+              data['ip'] ??
+              data['public_ip'];
+          final snapshotValues = optionsMap(
+            optionsMap(data['spec'])['provider_values'],
+          );
           final name = field('name', '实例 #${widget.vpsId}');
           final expire = DateTime.tryParse(
             field('expire_at'),
@@ -121,6 +132,11 @@ class _VPSDetailScreenState extends State<VPSDetailScreen> {
                       const SizedBox(height: 12),
                       InfoLine('实例 ID', '${widget.vpsId}', copy: true),
                       InfoLine('用户 ID', field('user_id')),
+                      if (field('upstream_notice', '').isNotEmpty)
+                        Text(
+                          field('upstream_notice'),
+                          style: const TextStyle(color: amber),
+                        ),
                       const SizedBox(height: 12),
                       Row(
                         children: [
@@ -168,17 +184,26 @@ class _VPSDetailScreenState extends State<VPSDetailScreen> {
                       InfoLine('套餐', field('package_name')),
                       InfoLine('处理器', '${field("cpu")} 核'),
                       InfoLine('内存', '${field("memory_gb")} GB'),
+                      InfoLine('端口数', field('port_num')),
                       InfoLine('磁盘', '${field("disk_gb")} GB'),
                       InfoLine('公网带宽', '${field("bandwidth_mbps")} Mbps'),
                       InfoLine(
                         '公网 IP',
-                        field('ip', field('public_ip')),
-                        copy: data['ip'] != null || data['public_ip'] != null,
+                        ip?.toString() ?? '—',
+                        copy: ip != null,
                       ),
                     ],
                   ),
                 ),
                 const SizedBox(height: 12),
+                if (snapshotValues.isNotEmpty) ...[
+                  _InstanceValues(
+                    snapshotValues,
+                    data['goods_type_id'],
+                    key: ValueKey(data['goods_type_id']),
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 Panel(
                   title: '计费与管理',
                   child: Column(
@@ -223,4 +248,48 @@ class _VPSDetailScreenState extends State<VPSDetailScreen> {
       if (mounted) setState(() => _busy = false);
     }
   }
+}
+
+class _InstanceValues extends StatefulWidget {
+  const _InstanceValues(this.values, this.goodsType, {super.key});
+  final OptionsMap values;
+  final int? goodsType;
+  @override
+  State<_InstanceValues> createState() => _InstanceValuesState();
+}
+
+class _InstanceValuesState extends State<_InstanceValues> {
+  late final schema = readOptions(
+    context.read<AppState>().apiClient,
+    widget.goodsType,
+  );
+  @override
+  Widget build(BuildContext context) => FutureBuilder<OptionsMap>(
+    future: schema,
+    builder: (context, result) {
+      final plan = PlanOptions(result.data ?? {}, widget.values);
+      return Panel(
+        title: '开通参数',
+        child: Column(
+          children: [
+            if (!plan.available)
+              Text(
+                result.connectionState == ConnectionState.waiting
+                    ? '读取参数中…'
+                    : '暂时无法读取插件声明',
+                style: secondary,
+              )
+            else
+              for (final f in plan.fields)
+                if (widget.values.containsKey(f['key']))
+                  InfoLine(f['name'], switch (widget.values[f['key']]) {
+                    true => '开启',
+                    false => '关闭',
+                    final v => '$v',
+                  }),
+          ],
+        ),
+      );
+    },
+  );
 }

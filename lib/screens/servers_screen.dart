@@ -1,3 +1,4 @@
+import 'catalog/provider_options.dart';
 import 'dart:async';
 import 'vps_detail_screen.dart';
 import '../widgets/console.dart';
@@ -507,49 +508,88 @@ class _VpsTile extends StatelessWidget {
   }
 
   Future<void> _openResize(BuildContext context, VpsItem item) async {
+    final plan = PlanOptions(
+      await readOptions(context.read<AppState>().apiClient, item.goodsTypeId),
+      item.providerValues,
+      instance: true,
+    );
+    if (!context.mounted) return;
+    String? problem;
     final cpu = TextEditingController(text: '0');
     final mem = TextEditingController(text: '0');
     final disk = TextEditingController(text: '0');
     final bw = TextEditingController(text: '0');
     final ok = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('改配'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: cpu,
-              decoration: const InputDecoration(labelText: 'CPU'),
-              keyboardType: TextInputType.number,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: const Text('改配'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: cpu,
+                  decoration: const InputDecoration(labelText: 'CPU'),
+                  keyboardType: TextInputType.number,
+                ),
+                TextField(
+                  controller: mem,
+                  decoration: const InputDecoration(labelText: '内存GB'),
+                  keyboardType: TextInputType.number,
+                ),
+                TextField(
+                  controller: disk,
+                  enabled: !plan.fixed,
+                  decoration: InputDecoration(
+                    labelText: '磁盘GB',
+                    helperText: plan.fixed
+                        ? '磁盘固定为 ${item.diskGb} GB'
+                        : '填 0 保持原容量',
+                  ),
+                  keyboardType: TextInputType.number,
+                ),
+                TextField(
+                  controller: bw,
+                  decoration: const InputDecoration(labelText: '带宽Mbps'),
+                  keyboardType: TextInputType.number,
+                ),
+              ],
             ),
-            TextField(
-              controller: mem,
-              decoration: const InputDecoration(labelText: '内存GB'),
-              keyboardType: TextInputType.number,
+          ),
+          actions: [
+            if (problem != null)
+              Text(problem!, style: const TextStyle(color: Colors.red)),
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('取消'),
             ),
-            TextField(
-              controller: disk,
-              decoration: const InputDecoration(labelText: '磁盘GB'),
-              keyboardType: TextInputType.number,
-            ),
-            TextField(
-              controller: bw,
-              decoration: const InputDecoration(labelText: '带宽Mbps'),
-              keyboardType: TextInputType.number,
+            FilledButton(
+              onPressed: () {
+                if ([
+                  cpu,
+                  mem,
+                  disk,
+                  bw,
+                ].any((c) => (int.tryParse(c.text.trim()) ?? -1) < 0)) {
+                  update(() => problem = '请填写非负整数');
+                  return;
+                }
+                final n = int.parse(disk.text.trim());
+                final issue = plan.problem(
+                  n == 0 ? item.diskGb : n,
+                  previous: item.diskGb,
+                );
+                if (issue != null) {
+                  update(() => problem = issue);
+                  return;
+                }
+                Navigator.pop(context, true);
+              },
+              child: const Text('保存'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('保存'),
-          ),
-        ],
       ),
     );
     if (ok == true) {
@@ -624,6 +664,13 @@ class _VpsTile extends StatelessWidget {
   }
 
   Future<void> _openEdit(BuildContext context, VpsItem item) async {
+    final plan = PlanOptions(
+      await readOptions(context.read<AppState>().apiClient, item.goodsTypeId),
+      item.providerValues,
+      instance: true,
+    );
+    if (!context.mounted) return;
+    String? problem;
     final monthly = TextEditingController(text: item.monthlyPrice.toString());
     final pkgName = TextEditingController(text: item.packageName);
     final cpu = TextEditingController(text: item.cpu.toString());
@@ -641,105 +688,155 @@ class _VpsTile extends StatelessWidget {
 
     final ok = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('编辑 VPS'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              DropdownButtonFormField<String>(
-                value: syncMode,
-                items: const [
-                  DropdownMenuItem(value: 'local', child: Text('只修改本地')),
-                  DropdownMenuItem(value: 'automation', child: Text('同步到自动化')),
-                ],
-                onChanged: (value) => syncMode = value ?? syncMode,
-                decoration: const InputDecoration(labelText: '同步模式'),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: packageId,
-                decoration: const InputDecoration(labelText: '套餐 ID'),
-                keyboardType: TextInputType.number,
-              ),
-              TextField(
-                controller: monthly,
-                decoration: const InputDecoration(labelText: '月费'),
-                keyboardType: TextInputType.number,
-              ),
-              TextField(
-                controller: pkgName,
-                decoration: const InputDecoration(labelText: '套餐名'),
-              ),
-              TextField(
-                controller: cpu,
-                decoration: const InputDecoration(labelText: 'CPU'),
-                keyboardType: TextInputType.number,
-              ),
-              TextField(
-                controller: mem,
-                decoration: const InputDecoration(labelText: '内存GB'),
-                keyboardType: TextInputType.number,
-              ),
-              TextField(
-                controller: disk,
-                decoration: const InputDecoration(labelText: '磁盘GB'),
-                keyboardType: TextInputType.number,
-              ),
-              TextField(
-                controller: bw,
-                decoration: const InputDecoration(labelText: '带宽Mbps'),
-                keyboardType: TextInputType.number,
-              ),
-              TextField(
-                controller: port,
-                decoration: const InputDecoration(labelText: '端口数'),
-                keyboardType: TextInputType.number,
-              ),
-              DropdownButtonFormField<String>(
-                value: status,
-                items: const [
-                  DropdownMenuItem(value: 'running', child: Text('运行中')),
-                  DropdownMenuItem(value: 'stopped', child: Text('已关机')),
-                  DropdownMenuItem(value: 'provisioning', child: Text('开通中')),
-                ],
-                onChanged: (value) => status = value ?? status,
-                decoration: const InputDecoration(labelText: '状态'),
-              ),
-              DropdownButtonFormField<String>(
-                value: adminStatus,
-                items: const [
-                  DropdownMenuItem(value: 'normal', child: Text('normal')),
-                  DropdownMenuItem(value: 'abuse', child: Text('abuse')),
-                  DropdownMenuItem(value: 'fraud', child: Text('fraud')),
-                  DropdownMenuItem(value: 'locked', child: Text('locked')),
-                ],
-                onChanged: (value) => adminStatus = value ?? adminStatus,
-                decoration: const InputDecoration(labelText: '管理状态'),
-              ),
-              TextField(
-                controller: systemId,
-                decoration: const InputDecoration(labelText: '系统镜像ID'),
-                keyboardType: TextInputType.number,
-              ),
-            ],
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: const Text('编辑 VPS'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButtonFormField<String>(
+                  value: syncMode,
+                  items: const [
+                    DropdownMenuItem(value: 'local', child: Text('只修改本地')),
+                    DropdownMenuItem(
+                      value: 'automation',
+                      child: Text('同步到自动化'),
+                    ),
+                  ],
+                  onChanged: (value) =>
+                      update(() => syncMode = value ?? syncMode),
+                  decoration: const InputDecoration(labelText: '同步模式'),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: packageId,
+                  decoration: const InputDecoration(labelText: '套餐 ID'),
+                  keyboardType: TextInputType.number,
+                ),
+                TextField(
+                  controller: monthly,
+                  decoration: const InputDecoration(labelText: '月费'),
+                  keyboardType: TextInputType.number,
+                ),
+                TextField(
+                  controller: pkgName,
+                  decoration: const InputDecoration(labelText: '套餐名'),
+                ),
+                TextField(
+                  controller: cpu,
+                  decoration: const InputDecoration(labelText: 'CPU'),
+                  keyboardType: TextInputType.number,
+                ),
+                TextField(
+                  controller: mem,
+                  decoration: const InputDecoration(labelText: '内存GB'),
+                  keyboardType: TextInputType.number,
+                ),
+                TextField(
+                  controller: disk,
+                  enabled: syncMode != 'automation' || !plan.fixed,
+                  decoration: const InputDecoration(labelText: '磁盘GB'),
+                  keyboardType: TextInputType.number,
+                ),
+                TextField(
+                  controller: bw,
+                  decoration: const InputDecoration(labelText: '带宽Mbps'),
+                  keyboardType: TextInputType.number,
+                ),
+                TextField(
+                  controller: port,
+                  decoration: const InputDecoration(labelText: '端口数'),
+                  keyboardType: TextInputType.number,
+                ),
+                DropdownButtonFormField<String>(
+                  value: status,
+                  items: [
+                    if (![
+                      'running',
+                      'stopped',
+                      'provisioning',
+                    ].contains(status))
+                      DropdownMenuItem(value: status, child: Text(status)),
+                    DropdownMenuItem(value: 'running', child: Text('运行中')),
+                    DropdownMenuItem(value: 'stopped', child: Text('已关机')),
+                    DropdownMenuItem(value: 'provisioning', child: Text('开通中')),
+                  ],
+                  onChanged: (value) => status = value ?? status,
+                  decoration: const InputDecoration(labelText: '状态'),
+                ),
+                DropdownButtonFormField<String>(
+                  value: adminStatus,
+                  items: [
+                    if (![
+                      'normal',
+                      'abuse',
+                      'fraud',
+                      'locked',
+                    ].contains(adminStatus))
+                      DropdownMenuItem(
+                        value: adminStatus,
+                        child: Text(adminStatus),
+                      ),
+                    DropdownMenuItem(value: 'normal', child: Text('normal')),
+                    DropdownMenuItem(value: 'abuse', child: Text('abuse')),
+                    DropdownMenuItem(value: 'fraud', child: Text('fraud')),
+                    DropdownMenuItem(value: 'locked', child: Text('locked')),
+                  ],
+                  onChanged: (value) => adminStatus = value ?? adminStatus,
+                  decoration: const InputDecoration(labelText: '管理状态'),
+                ),
+                TextField(
+                  controller: systemId,
+                  decoration: const InputDecoration(labelText: '系统镜像ID'),
+                  keyboardType: TextInputType.number,
+                ),
+                if (syncMode == 'automation')
+                  ProviderFields(plan, disk: disk, bandwidth: bw, ports: port),
+              ],
+            ),
           ),
+          actions: [
+            if (problem != null)
+              Text(problem!, style: const TextStyle(color: Colors.red)),
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () {
+                if ([
+                  cpu,
+                  mem,
+                  disk,
+                  bw,
+                  port,
+                  packageId,
+                  systemId,
+                ].any((c) => (int.tryParse(c.text.trim()) ?? -1) < 0)) {
+                  update(() => problem = '请填写非负整数');
+                  return;
+                }
+                final n = int.parse(disk.text.trim());
+                final issue = syncMode == 'automation'
+                    ? plan.problem(n, previous: item.diskGb)
+                    : null;
+                if (issue != null) {
+                  update(() => problem = issue);
+                  return;
+                }
+                Navigator.pop(context, true);
+              },
+              child: const Text('保存'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('保存'),
-          ),
-        ],
       ),
     );
     if (ok == true) {
       item.editPayload = {
         'sync_mode': syncMode,
+        if (syncMode == 'automation') ...plan.payload,
         'package_id': int.tryParse(packageId.text.trim()) ?? 0,
         'monthly_price': double.tryParse(monthly.text.trim()) ?? 0,
         'package_name': pkgName.text.trim(),
@@ -886,6 +983,8 @@ class _VpsTile extends StatelessWidget {
 }
 
 class VpsItem {
+  final int? goodsTypeId;
+  final OptionsMap providerValues;
   final int id;
   final int userId;
   String? username;
@@ -914,6 +1013,8 @@ class VpsItem {
   String deleteReason = '';
 
   VpsItem({
+    this.goodsTypeId,
+    this.providerValues = const {},
     this.name = "",
     this.ip = "",
     required this.id,
@@ -944,6 +1045,8 @@ class VpsItem {
       json['status']?.toString() ?? '',
     );
     return VpsItem(
+      goodsTypeId: json['goods_type_id'] as int?,
+      providerValues: optionsMap(optionsMap(json['spec'])['provider_values']),
       name: _asString(json['name']),
       ip: _asString(json['ip'] ?? json['public_ip'] ?? json['ipv4']),
       id: json['id'] as int? ?? 0,
@@ -1006,6 +1109,7 @@ class _CreateVpsRecordDialogState extends State<_CreateVpsRecordDialog> {
   final _monthlyPriceCtl = TextEditingController(text: '0');
 
   bool _submitting = false;
+  bool _provision = false;
   bool _loadingUsers = false;
   bool _loadingGoodsTypes = false;
   bool _loadingRegions = false;
@@ -1118,7 +1222,7 @@ class _CreateVpsRecordDialogState extends State<_CreateVpsRecordDialog> {
         final name = _asString(row['name'] ?? row['Name']);
         data.add(_SimpleRegion(id: id, name: name.isEmpty ? '$id' : name));
       }
-      if (!mounted) return;
+      if (!mounted || goodsTypeId != _goodsTypeId) return;
       setState(() => _regions = data);
     } catch (e) {
       if (!mounted) return;
@@ -1149,7 +1253,9 @@ class _CreateVpsRecordDialogState extends State<_CreateVpsRecordDialog> {
           _SimpleLine(id: id, regionId: rid, name: name.isEmpty ? '$id' : name),
         );
       }
-      if (!mounted) return;
+      if (!mounted || goodsTypeId != _goodsTypeId || _regionId != regionId) {
+        return;
+      }
       setState(() => _lines = data);
     } catch (e) {
       if (!mounted) return;
@@ -1192,7 +1298,7 @@ class _CreateVpsRecordDialogState extends State<_CreateVpsRecordDialog> {
           ),
         );
       }
-      if (!mounted) return;
+      if (!mounted || goodsTypeId != _goodsTypeId || lineId != _lineId) return;
       setState(() => _packages = data);
     } catch (e) {
       if (!mounted) return;
@@ -1230,7 +1336,88 @@ class _CreateVpsRecordDialogState extends State<_CreateVpsRecordDialog> {
     });
   }
 
+  Future<int?> _confirmProvision(Map<String, dynamic> request) async {
+    final res = await widget.client.getJson(
+      '/admin/api/v1/system-images',
+      query: {'plan_group_id': '${request['line_id']}'},
+    );
+    if (!mounted) return null;
+    final images = {
+      for (final row in _readItems(res))
+        if (row['enabled'] != false &&
+            _asInt(row['id']) > 0 &&
+            _asString(row['name']).isNotEmpty)
+          _asInt(row['id']): _asString(row['name']),
+    };
+    final pkg = _packages
+        .where((p) => p.id == request['package_id'])
+        .firstOrNull;
+    int? image;
+    return showDialog<int>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: const Text('确认开通实例'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  '此操作会在上游创建真实实例，可能产生费用。',
+                  style: Theme.of(
+                    context,
+                  ).textTheme.bodyMedium?.copyWith(color: amber),
+                ),
+                const SizedBox(height: 12),
+                InfoLine('用户 ID', "${request['user_id']}"),
+                InfoLine('机器名', request['name']),
+                InfoLine('套餐', pkg?.displayName ?? ''),
+                InfoLine('月费', "¥ ${request['monthly_price']}"),
+                InfoLine(
+                  '到期时间',
+                  _expireAt == null
+                      ? '默认一个月'
+                      : _formatLocal(_expireAt!.toIso8601String()),
+                ),
+                const SizedBox(height: 10),
+                if (images.isEmpty)
+                  const Text('该线路没有可用镜像，请先同步镜像。')
+                else
+                  DropdownButtonFormField<int>(
+                    isExpanded: true,
+                    decoration: const InputDecoration(labelText: '系统镜像'),
+                    items: [
+                      for (final e in images.entries)
+                        DropdownMenuItem(
+                          value: e.key,
+                          child: Text(e.value, overflow: TextOverflow.ellipsis),
+                        ),
+                    ],
+                    onChanged: (v) => update(() => image = v),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: image == null
+                  ? null
+                  : () => Navigator.pop(context, image),
+              child: const Text('确认开通'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Future<void> _submit() async {
+    if (_submitting) return;
     if (_userId == null ||
         _goodsTypeId == null ||
         _regionId == null ||
@@ -1240,6 +1427,16 @@ class _CreateVpsRecordDialogState extends State<_CreateVpsRecordDialog> {
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(const SnackBar(content: Text('请完整填写必填项')));
+      return;
+    }
+    final monthly = double.tryParse(_monthlyPriceCtl.text.trim());
+    if (monthly == null ||
+        !monthly.isFinite ||
+        monthly < 0 ||
+        (_provision && _expireAt?.isBefore(DateTime.now()) == true)) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('请检查月费和到期时间')));
       return;
     }
     setState(() => _submitting = true);
@@ -1252,15 +1449,25 @@ class _CreateVpsRecordDialogState extends State<_CreateVpsRecordDialog> {
         'line_id': _lineId,
         'package_id': _packageId,
         'monthly_price': _asDouble(_monthlyPriceCtl.text.trim()),
-        'provision': false,
+        'provision': _provision,
         if (_expireAt != null)
           'expire_at': _expireAt!.toUtc().toIso8601String(),
       };
-      await widget.client.postJson('/admin/api/v1/vps', body: payload);
+      if (_provision) {
+        final image = await _confirmProvision(payload);
+        if (image == null || !mounted) return;
+        payload['system_id'] = image;
+        // The selected row is a plan group. The controller resolves the
+        // upstream line, OS and provider snapshot from the package/image.
+        payload.remove('line_id');
+      }
+      await widget.client
+          .postJson('/admin/api/v1/vps', body: payload)
+          .timeout(const Duration(seconds: 90));
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('记录添加成功')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(_provision ? '开通请求已提交' : '记录添加成功')),
+      );
       Navigator.pop(context, true);
     } on ApiException catch (e) {
       if (!mounted) return;
@@ -1269,9 +1476,11 @@ class _CreateVpsRecordDialogState extends State<_CreateVpsRecordDialog> {
       ).showSnackBar(SnackBar(content: Text('添加记录失败：${e.message}')));
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('添加记录失败：$e')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(_provision ? '开通结果未确认，请核对实例列表后再操作。' : '添加记录失败：$e'),
+        ),
+      );
     } finally {
       if (mounted) setState(() => _submitting = false);
     }
@@ -1280,175 +1489,198 @@ class _CreateVpsRecordDialogState extends State<_CreateVpsRecordDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: const Text('新建记录'),
+      title: Text(_provision ? '开通实例' : '新建记录'),
       content: SizedBox(
         width: 560,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              DropdownButtonFormField<int>(
-                value: _userId,
-                isExpanded: true,
-                decoration: const InputDecoration(labelText: '用户*'),
-                items: _users
-                    .map(
-                      (e) => DropdownMenuItem<int>(
-                        value: e.id,
-                        child: Text(e.label, overflow: TextOverflow.ellipsis),
-                      ),
-                    )
-                    .toList(),
-                onChanged: _loadingUsers
-                    ? null
-                    : (v) => setState(() => _userId = v),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: _nameCtl,
-                decoration: const InputDecoration(
-                  labelText: '机器名*',
-                  hintText: '必须与自动化系统机器名一致',
+        child: AbsorbPointer(
+          absorbing: _submitting,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('同时开通上游实例'),
+                  subtitle: Text(
+                    _provision ? '下一步选择系统镜像并确认开通' : '只添加记录，按机器名关联已有实例',
+                  ),
+                  value: _provision,
+                  onChanged: (v) => setState(() => _provision = v),
                 ),
-              ),
-              const SizedBox(height: 8),
-              DropdownButtonFormField<int>(
-                value: _goodsTypeId,
-                decoration: const InputDecoration(labelText: '商品类型*'),
-                items: _goodsTypes
-                    .map(
-                      (e) => DropdownMenuItem<int>(
-                        value: e.id,
-                        child: Text(e.label),
-                      ),
-                    )
-                    .toList(),
-                onChanged: _loadingGoodsTypes
-                    ? null
-                    : (v) async {
-                        if (v == null) return;
-                        setState(() {
-                          _goodsTypeId = v;
-                          _regionId = null;
-                          _lineId = null;
-                          _packageId = null;
-                          _regions = [];
-                          _lines = [];
-                          _packages = [];
-                          _monthlyPriceCtl.text = '0';
-                        });
-                        await _loadRegions(v);
-                        await _loadLines(v);
-                      },
-              ),
-              const SizedBox(height: 8),
-              DropdownButtonFormField<int>(
-                value: _regionId,
-                decoration: const InputDecoration(labelText: '地区*'),
-                items: _regions
-                    .map(
-                      (e) => DropdownMenuItem<int>(
-                        value: e.id,
-                        child: Text(e.name),
-                      ),
-                    )
-                    .toList(),
-                onChanged: (_loadingRegions || _goodsTypeId == null)
-                    ? null
-                    : (v) async {
-                        setState(() {
-                          _regionId = v;
-                          _lineId = null;
-                          _packageId = null;
-                          _lines = [];
-                          _packages = [];
-                          _monthlyPriceCtl.text = '0';
-                        });
-                        if (_goodsTypeId != null) {
-                          await _loadLines(_goodsTypeId!, regionId: v);
-                        }
-                      },
-              ),
-              const SizedBox(height: 8),
-              DropdownButtonFormField<int>(
-                value: _lineId,
-                decoration: const InputDecoration(labelText: '线路*'),
-                items: _lines
-                    .map(
-                      (e) => DropdownMenuItem<int>(
-                        value: e.id,
-                        child: Text(e.name),
-                      ),
-                    )
-                    .toList(),
-                onChanged: (_loadingLines || _goodsTypeId == null)
-                    ? null
-                    : (v) async {
-                        setState(() {
-                          _lineId = v;
-                          _packageId = null;
-                          _packages = [];
-                          _monthlyPriceCtl.text = '0';
-                        });
-                        if (_goodsTypeId != null && v != null) {
-                          await _loadPackages(_goodsTypeId!, v);
-                        }
-                      },
-              ),
-              const SizedBox(height: 8),
-              DropdownButtonFormField<int>(
-                value: _packageId,
-                decoration: const InputDecoration(labelText: '套餐*'),
-                items: _packages
-                    .map(
-                      (e) => DropdownMenuItem<int>(
-                        value: e.id,
-                        child: Text(e.displayName),
-                      ),
-                    )
-                    .toList(),
-                onChanged: (_loadingPackages || _lineId == null)
-                    ? null
-                    : (v) {
-                        setState(() => _packageId = v);
-                        _SimplePackage? pkg;
-                        for (final it in _packages) {
-                          if (it.id == v) {
-                            pkg = it;
-                            break;
+                DropdownButtonFormField<int>(
+                  value: _userId,
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: '用户*'),
+                  items: _users
+                      .map(
+                        (e) => DropdownMenuItem<int>(
+                          value: e.id,
+                          child: Text(e.label, overflow: TextOverflow.ellipsis),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: _loadingUsers
+                      ? null
+                      : (v) => setState(() => _userId = v),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _nameCtl,
+                  decoration: InputDecoration(
+                    labelText: '机器名*',
+                    hintText: _provision ? '输入新机器名' : '必须与自动化系统机器名一致',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                DropdownButtonFormField<int>(
+                  value: _goodsTypeId,
+                  isExpanded: true,
+                  key: ValueKey(('_goodsTypeId', _goodsTypeId)),
+                  decoration: const InputDecoration(labelText: '商品类型*'),
+                  items: _goodsTypes
+                      .map(
+                        (e) => DropdownMenuItem<int>(
+                          value: e.id,
+                          child: Text(e.label),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: _loadingGoodsTypes
+                      ? null
+                      : (v) async {
+                          if (v == null) return;
+                          setState(() {
+                            _goodsTypeId = v;
+                            _regionId = null;
+                            _lineId = null;
+                            _packageId = null;
+                            _regions = [];
+                            _lines = [];
+                            _packages = [];
+                            _monthlyPriceCtl.text = '0';
+                          });
+                          await _loadRegions(v);
+                          await _loadLines(v);
+                        },
+                ),
+                const SizedBox(height: 8),
+                DropdownButtonFormField<int>(
+                  value: _regionId,
+                  isExpanded: true,
+                  key: ValueKey(('_regionId', _regionId)),
+                  decoration: const InputDecoration(labelText: '地区*'),
+                  items: _regions
+                      .map(
+                        (e) => DropdownMenuItem<int>(
+                          value: e.id,
+                          child: Text(e.name),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (_loadingRegions || _goodsTypeId == null)
+                      ? null
+                      : (v) async {
+                          setState(() {
+                            _regionId = v;
+                            _lineId = null;
+                            _packageId = null;
+                            _lines = [];
+                            _packages = [];
+                            _monthlyPriceCtl.text = '0';
+                          });
+                          if (_goodsTypeId != null) {
+                            await _loadLines(_goodsTypeId!, regionId: v);
                           }
-                        }
-                        if (pkg != null) {
-                          _monthlyPriceCtl.text = pkg.monthlyPrice.toString();
-                        }
-                      },
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: _monthlyPriceCtl,
-                decoration: const InputDecoration(labelText: '价格(月费)'),
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
+                        },
                 ),
-              ),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      _expireAt == null
-                          ? '到期时间：未设置'
-                          : '到期时间：${_formatLocal(_expireAt!.toIso8601String())}',
+                const SizedBox(height: 8),
+                DropdownButtonFormField<int>(
+                  value: _lineId,
+                  isExpanded: true,
+                  key: ValueKey(('_lineId', _lineId)),
+                  decoration: const InputDecoration(labelText: '线路*'),
+                  items: _lines
+                      .map(
+                        (e) => DropdownMenuItem<int>(
+                          value: e.id,
+                          child: Text(e.name),
+                        ),
+                      )
+                      .toList(),
+                  onChanged:
+                      (_loadingLines ||
+                          _goodsTypeId == null ||
+                          _regionId == null)
+                      ? null
+                      : (v) async {
+                          setState(() {
+                            _lineId = v;
+                            _packageId = null;
+                            _packages = [];
+                            _monthlyPriceCtl.text = '0';
+                          });
+                          if (_goodsTypeId != null && v != null) {
+                            await _loadPackages(_goodsTypeId!, v);
+                          }
+                        },
+                ),
+                const SizedBox(height: 8),
+                DropdownButtonFormField<int>(
+                  value: _packageId,
+                  isExpanded: true,
+                  key: ValueKey(('_packageId', _packageId)),
+                  decoration: const InputDecoration(labelText: '套餐*'),
+                  items: _packages
+                      .map(
+                        (e) => DropdownMenuItem<int>(
+                          value: e.id,
+                          child: Text(e.displayName),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (_loadingPackages || _lineId == null)
+                      ? null
+                      : (v) {
+                          setState(() => _packageId = v);
+                          _SimplePackage? pkg;
+                          for (final it in _packages) {
+                            if (it.id == v) {
+                              pkg = it;
+                              break;
+                            }
+                          }
+                          if (pkg != null) {
+                            _monthlyPriceCtl.text = pkg.monthlyPrice.toString();
+                          }
+                        },
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _monthlyPriceCtl,
+                  decoration: const InputDecoration(labelText: '价格(月费)'),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _expireAt == null
+                            ? '到期时间：未设置'
+                            : '到期时间：${_formatLocal(_expireAt!.toIso8601String())}',
+                      ),
                     ),
-                  ),
-                  TextButton.icon(
-                    onPressed: _selectExpireAt,
-                    icon: const Icon(Icons.calendar_today),
-                    label: const Text('选择'),
-                  ),
-                ],
-              ),
-            ],
+                    TextButton.icon(
+                      onPressed: _selectExpireAt,
+                      icon: const Icon(Icons.calendar_today),
+                      label: const Text('选择'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -1459,7 +1691,13 @@ class _CreateVpsRecordDialogState extends State<_CreateVpsRecordDialog> {
         ),
         FilledButton(
           onPressed: _submitting ? null : _submit,
-          child: Text(_submitting ? '提交中...' : '创建'),
+          child: Text(
+            _submitting
+                ? '提交中...'
+                : _provision
+                ? '下一步'
+                : '创建',
+          ),
         ),
       ],
     );
