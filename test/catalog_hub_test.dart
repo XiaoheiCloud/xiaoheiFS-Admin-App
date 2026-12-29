@@ -12,11 +12,39 @@ class _CatalogState extends AppState {
 }
 
 class _CatalogClient extends Client {
+  Map<String, dynamic>? saved;
+  @override
+  Future<Map<String, dynamic>> patchJson(
+    String path, {
+    Object? body,
+    Map<String, String>? query,
+  }) async {
+    expect(path, '/admin/api/v1/packages/3');
+    saved = body as Map<String, dynamic>;
+    return {};
+  }
+
   @override
   Future<Map<String, dynamic>> getJson(
     String path, {
     Map<String, String>? query,
   }) async {
+    if (path.endsWith('/capabilities')) {
+      expect(path, '/admin/api/v1/goods-types/3/capabilities');
+      return {
+        'goods_type_id': 3,
+        'provider': {
+          'fields': [
+            {
+              'name': '独立 IP',
+              'type': 'boolean',
+              'change': 'free',
+              'key': 'public_ip',
+            },
+          ],
+        },
+      };
+    }
     final items = switch (path.split('/').last) {
       'goods-types' => [
         {
@@ -52,6 +80,10 @@ class _CatalogClient extends Client {
           'active': true,
           'visible': true,
           'monthly_price': 39.90,
+          'integration_package_id': 8,
+          'price_sync': 'follow',
+          'price_percent': 130,
+          'provider_values': {'retired': 4, 'public_ip': false},
           'capacity_remaining': 18,
         },
       ],
@@ -62,6 +94,43 @@ class _CatalogClient extends Client {
 }
 
 void main() {
+  testWidgets(
+    'editing an advanced switch preserves retired parameters and skips upstream prices',
+    (t) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(360, 760);
+      addTearDown(t.view.reset);
+      final state = _CatalogState();
+      await t.pumpWidget(
+        ChangeNotifierProvider<AppState>.value(
+          value: state,
+          child: MaterialApp(
+            theme: consoleTheme(),
+            home: const CatalogHubScreen(),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      Future<void> tap(Finder f) async {
+        await t.ensureVisible(f);
+        await t.pumpAndSettle();
+        await t.tap(f);
+        await t.pumpAndSettle();
+      }
+
+      await tap(find.text('套餐').first);
+      await tap(find.text('编辑').first);
+      expect(find.text('独立 IP'), findsOneWidget);
+      await tap(find.byType(Switch).first);
+      await tap(find.text('保存'));
+      final payload = state.apiClient.saved!;
+      expect(payload['provider_values'], {'retired': 4, 'public_ip': true});
+      expect(payload.containsKey('monthly_price'), false);
+      expect(payload.containsKey('integration_package_id'), false);
+      expect(payload['disk_gb'], isA<int>());
+    },
+  );
+
   testWidgets('compact actions fit, all three sync entry points preview only', (
     t,
   ) async {

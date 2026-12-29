@@ -1,3 +1,4 @@
+import 'provider_options.dart';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -192,6 +193,12 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
       'port_num': _double(m['port_num'] ?? m['PortNum']),
       'monthly_price': _double(m['monthly_price'] ?? m['Monthly']),
       'price_sync': _str(m['price_sync'] ?? m['PriceSync']),
+      'price_percent': _int(m['price_percent']) ?? 100,
+      'integration_package_id': _int(
+        m['integration_package_id'] ?? m['IntegrationPackageID'],
+      ),
+      'upstream_quotas': optionsMap(m['upstream_quotas']),
+      'provider_values': optionsMap(m['provider_values']),
       'active': _bool(m['active'] ?? m['Active']),
       'visible': _bool(m['visible'] ?? m['Visible']),
       'capacity_remaining': _double(
@@ -748,6 +755,10 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
     final client = _client;
     if (client == null) return;
     final original = _str(record?['automation_plugin_id']);
+    final policy = record == null
+        ? null
+        : FeaturePolicy(await readOptions(client, _int(record['id'])));
+    if (!mounted || !identical(client, _client)) return;
     var plugin = original;
     final plugins = <String>{};
     final config = <String, dynamic>{};
@@ -911,6 +922,47 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                       if (field.value['x-confirm-for'] != null &&
                           config[field.value['x-confirm-for']] != true)
                         const SizedBox.shrink()
+                      else if (field.key == 'image_nodes' &&
+                          field.value['title'] == '按节点筛选系统镜像' &&
+                          config['api_mode'] != 'legacy' &&
+                          _str(config[field.key]).isEmpty)
+                        const SizedBox.shrink()
+                      else if (field.key == 'image_nodes' &&
+                          field.value['title'] == '按节点筛选系统镜像' &&
+                          field.value['type'] == 'string')
+                        NodeFilter(
+                          _str(config[field.key]),
+                          (v) => config[field.key] = v,
+                          key: ValueKey('$revision-nodes'),
+                        )
+                      else if (field.value['enum'] is List &&
+                          !secret(field.key))
+                        Padding(
+                          padding: const EdgeInsets.only(top: 14),
+                          child: DropdownButtonFormField<dynamic>(
+                            key: ValueKey('$revision-${field.key}'),
+                            isExpanded: true,
+                            decoration: InputDecoration(
+                              labelText: label(field.key),
+                            ),
+                            initialValue:
+                                (field.value['enum'] as List).contains(
+                                  config[field.key],
+                                )
+                                ? config[field.key]
+                                : null,
+                            items: [
+                              for (final opt
+                                  in (field.value['enum'] as List).toSet())
+                                DropdownMenuItem(
+                                  value: opt,
+                                  child: Text('$opt'),
+                                ),
+                            ],
+                            onChanged: (v) =>
+                                setState(() => config[field.key] = v),
+                          ),
+                        )
                       else if (field.value['type'] == 'boolean')
                         SwitchListTile(
                           title: Text(label(field.key)),
@@ -968,6 +1020,10 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                     title: const Text('启用'),
                     onChanged: (val) => setState(() => active = val),
                   ),
+                  if (policy != null && original == plugin)
+                    ProviderGates(policy)
+                  else if (plugin.isNotEmpty)
+                    const Text('保存后重新编辑，可设置插件支持的功能。'),
                   if (problem.isNotEmpty)
                     Text(problem, style: const TextStyle(color: Colors.red)),
                 ],
@@ -992,6 +1048,11 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                       }
                       if (nameCtrl.text.trim().isEmpty) {
                         setState(() => problem = '请填写商品类型名称');
+                        return;
+                      }
+                      if (fields['image_nodes']?['title'] == '按节点筛选系统镜像' &&
+                          !validNodes(_str(config['image_nodes']))) {
+                        setState(() => problem = '请检查镜像筛选的区域与节点编号');
                         return;
                       }
                       for (final key in requiredFields) {
@@ -1045,6 +1106,23 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                             '/admin/api/v1/goods-types/$id',
                             body: payload,
                           );
+                          if (policy != null &&
+                              policy.edited &&
+                              plugin == original) {
+                            try {
+                              await client.patchJson(
+                                '/admin/api/v1/goods-types/$id/capabilities',
+                                body: policy.payload,
+                              );
+                            } catch (_) {
+                              if (context.mounted) {
+                                setState(
+                                  () => problem = '商品类型已保存，但功能限制未保存。请检查权限后重试。',
+                                );
+                              }
+                              return;
+                            }
+                          }
                         } else {
                           await client.postJson(
                             '/admin/api/v1/goods-types',
@@ -1438,6 +1516,45 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
   }
 
   Future<void> _openPackageEditor([Map<String, dynamic>? record]) async {
+    final selectedType = _goodsTypeId;
+    final client = _client;
+    final plan = PlanOptions(
+      await readOptions(client, selectedType),
+      record?['provider_values'],
+    );
+    if (!mounted ||
+        _goodsTypeId != selectedType ||
+        !identical(client, _client)) {
+      return;
+    }
+    final quota = optionsMap(record?['upstream_quotas']);
+    final summary = [
+      for (final entry in const {
+        'snapshot_num': '快照',
+        'backup_num': '备份',
+        'traffic': '流量',
+        'ipnum': 'IP',
+        'nat_domain_num': '域名',
+      }.entries)
+        if (quota[entry.key] != null)
+          '${entry.value} ${quota[entry.key]}${entry.key == "traffic" ? " GB" : " 个"}',
+      if (quota['is_nat'] == 1) 'NAT',
+    ].join(' · ');
+    final linked = (_int(record?['integration_package_id']) ?? 0) > 0;
+    const modes = {
+      'inherit': '继承目录策略',
+      'manual': '手动定价',
+      'follow': '跟随上游报价',
+      'floor': '只上调价格',
+    };
+    var mode = modes.containsKey(record?['price_sync'])
+        ? record!['price_sync'] as String
+        : 'inherit';
+    final ratio = TextEditingController(
+      text: '${record?['price_percent'] ?? 100}',
+    );
+    bool getAuto() => linked && ['follow', 'floor'].contains(mode);
+    String? problem;
     final nameCtrl = TextEditingController(text: _str(record?['name']));
     final coresCtrl = TextEditingController(text: _str(record?['cores']));
     final memoryCtrl = TextEditingController(text: _str(record?['memory_gb']));
@@ -1481,6 +1598,7 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                   const SizedBox(height: 12),
                   DropdownButtonFormField<int>(
                     value: planGroupId,
+                    isExpanded: true,
                     decoration: const InputDecoration(labelText: '线路'),
                     items: _lines
                         .map(
@@ -1504,7 +1622,51 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                     controller: cpuModelCtrl,
                     decoration: const InputDecoration(labelText: 'CPU 型号'),
                   ),
-                  _numberField('月费', priceCtrl),
+                  if (summary.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      child: Text('上游配额  $summary'),
+                    ),
+                  if (linked) ...[
+                    DropdownButtonFormField<String>(
+                      key: ValueKey(mode),
+                      initialValue: mode,
+                      isExpanded: true,
+                      decoration: const InputDecoration(labelText: '月费定价'),
+                      items: [
+                        for (final entry in modes.entries)
+                          DropdownMenuItem(
+                            value: entry.key,
+                            child: Text(entry.value),
+                          ),
+                      ],
+                      onChanged: (v) => setState(() => mode = v ?? mode),
+                    ),
+                    if (getAuto()) _numberField('报价比例（%）', ratio),
+                  ],
+                  TextField(
+                    controller: priceCtrl,
+                    enabled: !getAuto(),
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    decoration: InputDecoration(
+                      labelText: getAuto() ? '当前月费' : '月费',
+                      helperText: getAuto() ? '按上游报价和比例同步，保留本次同步价格。' : null,
+                    ),
+                    onChanged: (_) {
+                      if (linked && mode == 'inherit') {
+                        setState(() => mode = 'manual');
+                      }
+                    },
+                  ),
+                  ProviderFields(
+                    plan,
+                    disk: diskCtrl,
+                    bandwidth: bwCtrl,
+                    ports: portCtrl,
+                  ),
+
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
                     value: active,
@@ -1529,6 +1691,9 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
             ),
           ),
           actions: [
+            if (problem != null)
+              Text(problem!, style: const TextStyle(color: Colors.red)),
+
             TextButton(
               onPressed: saving ? null : () => Navigator.pop(context),
               child: const Text('取消'),
@@ -1538,21 +1703,78 @@ class _CatalogHubScreenState extends State<CatalogHubScreen>
                   ? null
                   : () async {
                       if (_client == null) return;
-                      setState(() => saving = true);
-                      final payload = {
-                        'goods_type_id': _goodsTypeId,
+                      final percent = int.tryParse(ratio.text);
+                      final monthly = double.tryParse(priceCtrl.text.trim());
+                      int? whole(TextEditingController c) {
+                        final n = num.tryParse(c.text.trim());
+                        if (n == null || !n.isFinite || n != n.truncate()) {
+                          return null;
+                        }
+                        return n.toInt();
+                      }
+
+                      final disk = whole(diskCtrl);
+                      final ports = portCtrl.text.trim().isEmpty
+                          ? 0
+                          : whole(portCtrl);
+                      String? error;
+                      if (nameCtrl.text.trim().isEmpty || planGroupId == null) {
+                        error = '请填写名称并选择线路';
+                      } else if ([
+                            whole(coresCtrl),
+                            whole(memoryCtrl),
+                            disk,
+                            whole(bwCtrl),
+                            ports,
+                          ].any((n) => n == null || n < 0) ||
+                          whole(capacityCtrl) == null) {
+                        error = '规格和端口数须为非负整数，余量须为整数';
+                      } else if (whole(coresCtrl)! < 1 ||
+                          whole(memoryCtrl)! < 1 ||
+                          disk! < 10 ||
+                          whole(bwCtrl)! < 1) {
+                        error = 'CPU、内存和带宽不能为零，磁盘至少 10 GB';
+                      } else if (getAuto() &&
+                          (percent == null || percent < 1 || percent > 10000)) {
+                        error = '报价比例应为 1 到 10000 的整数';
+                      } else if (!getAuto() &&
+                          (monthly == null ||
+                              !monthly.isFinite ||
+                              monthly < 0)) {
+                        error = '请输入有效月费';
+                      } else {
+                        error = plan.problem(disk);
+                      }
+                      if (error != null) {
+                        setState(() => problem = error);
+                        return;
+                      }
+                      setState(() {
+                        problem = null;
+                        saving = true;
+                      });
+                      final payload = <String, dynamic>{
+                        'goods_type_id': selectedType,
                         'name': nameCtrl.text.trim(),
                         'plan_group_id': planGroupId,
-                        'cores': _double(coresCtrl.text),
-                        'memory_gb': _double(memoryCtrl.text),
-                        'disk_gb': _double(diskCtrl.text),
-                        'bandwidth_mbps': _double(bwCtrl.text),
+                        'cores': whole(coresCtrl),
+                        'memory_gb': whole(memoryCtrl),
+                        'disk_gb': disk,
+                        'bandwidth_mbps': whole(bwCtrl),
                         'cpu_model': cpuModelCtrl.text.trim(),
-                        'port_num': _double(portCtrl.text),
-                        'monthly_price': _double(priceCtrl.text),
+                        'port_num': ports,
+                        if (!getAuto() &&
+                            (record == null ||
+                                monthly != record['monthly_price']))
+                          'monthly_price': monthly,
+                        if (linked && mode != record?['price_sync'])
+                          'price_sync': mode,
+                        if (getAuto() && percent != record?['price_percent'])
+                          'price_percent': percent,
                         'active': active,
                         'visible': visible,
-                        'capacity_remaining': _double(capacityCtrl.text),
+                        'capacity_remaining': whole(capacityCtrl),
+                        ...plan.payload,
                       };
                       try {
                         final id = record?['id'];
