@@ -96,6 +96,8 @@ class MarketController extends ChangeNotifier with WidgetsBindingObserver {
     view = saved.view;
     reviews = saved.reviews;
     jobs = rows(view['Jobs']);
+    checking = view['Checking'] == true;
+    offline = view['CheckFailed'] == true;
     if (view.isEmpty || now - saved.checked >= 60) {
       unawaited(load());
     } else {
@@ -123,6 +125,8 @@ class MarketController extends ChangeNotifier with WidgetsBindingObserver {
   int _reviewsGeneration = 0;
   Data view = {}, reviews = {};
   List<Data> jobs = [];
+  bool checking = false;
+  int installedRevision = 0;
   bool loading = false, offline = false, legacy = false, reviewError = false;
   String error = '', progressError = '';
   Timer? _timer;
@@ -134,11 +138,17 @@ class MarketController extends ChangeNotifier with WidgetsBindingObserver {
   List<Data> get items => rows(view['Items']);
   List<Data> comments(Data item) => rows(reviews[item['ID']]);
   Data? get running => jobs.where((j) => number(j['Ended']) == 0).firstOrNull;
+  int get remaining => jobs.where((j) => number(j['Ended']) == 0).length;
+  bool queued(String id) =>
+      jobs.any((j) => number(j['Ended']) == 0 && j['Plugin'] == id);
   bool get expired => number(view['Expires']) <= now;
   Data? find(String id) => items.where((p) => p['ID'] == id).firstOrNull;
 
   String blocked(Data p, String version) {
-    if (running != null) return '已有插件任务正在运行';
+    if (remaining >= 20) {
+      return '任务队列已满，请稍后重试';
+    }
+    if (queued(str(p['ID']))) return '该插件正在处理，请查看任务记录';
     if (expired) return '安全信息已过期，请检查更新';
     if (p['Withdrawn'] == true) return '插件已下架';
     if (pref(p)['Locked'] == true) return '版本已锁定，请先在版本管理中解锁';
@@ -168,7 +178,7 @@ class MarketController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> load({bool check = false}) async {
-    if (loading || _closed) return;
+    if (loading || _closed || check && checking) return;
     final generation = ++_generation;
     _timer?.cancel();
     loading = true;
@@ -176,7 +186,18 @@ class MarketController extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
     try {
       if (check) {
-        offline = (await post('check', {}))['fresh'] != true;
+        final result = await api.postJson(
+          '$marketBase/check',
+          query: {'async': '1'},
+          body: <String, dynamic>{},
+        );
+        if (_closed || generation != _generation) return;
+        if (result['accepted'] == true) {
+          checking = true;
+          cache.view = view = {...view, 'Checking': true};
+          return;
+        }
+        offline = result['fresh'] != true;
       }
       final response = await api.getJson('$marketBase/status');
       if (_closed || generation != _generation) return;
@@ -186,11 +207,16 @@ class MarketController extends ChangeNotifier with WidgetsBindingObserver {
         cache.invalidate();
         cache.view = {};
         cache.reviews = {};
+        checking = false;
         legacy = true;
         view = {};
         jobs = [];
         reviews = {};
         return;
+      }
+      checking = response['Checking'] == true;
+      if (response.containsKey('CheckFailed')) {
+        offline = response['CheckFailed'] == true;
       }
       cache.view = response;
       cache.checked = now;
@@ -207,6 +233,7 @@ class MarketController extends ChangeNotifier with WidgetsBindingObserver {
         cache.invalidate();
         cache.view = {};
         cache.reviews = {};
+        checking = false;
         legacy = true;
         view = {};
         jobs = [];
@@ -295,13 +322,14 @@ class MarketController extends ChangeNotifier with WidgetsBindingObserver {
     ++_generation;
     loading = false;
     jobs = [job, ...jobs.where((j) => j['ID'] != job['ID'])];
+    cache.view = view = {...view, 'Jobs': jobs};
     notifyListeners();
     _schedule();
   }
 
   void _schedule() {
     _timer?.cancel();
-    if (!_closed && _active && !loading && running != null) {
+    if (!_closed && _active && !loading && (running != null || checking)) {
       _timer = Timer(const Duration(milliseconds: 1500), _poll);
     }
   }
@@ -314,9 +342,26 @@ class MarketController extends ChangeNotifier with WidgetsBindingObserver {
       final result = await api.getJson('$marketBase/jobs');
       if (_closed || generation != _generation) return;
       progressError = '';
+      final pending = {
+        for (final j in jobs)
+          if (number(j['Ended']) == 0) j['ID'],
+      };
+      final checked = checking && result['checking'] != true;
+      checking = result['checking'] == true;
+      if (result.containsKey('failed')) offline = result['failed'] == true;
       jobs = rows(result['jobs']);
-      if (running == null) {
+      cache.view = view = {
+        ...view,
+        'Jobs': jobs,
+        'Checking': checking,
+        'CheckFailed': offline,
+      };
+      final finished = pending.any(
+        (id) => !jobs.any((j) => j['ID'] == id && number(j['Ended']) == 0),
+      );
+      if (checked || finished) {
         cache.invalidate();
+        if (finished) installedRevision++;
         await load();
       } else {
         notifyListeners();

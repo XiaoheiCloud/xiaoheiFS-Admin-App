@@ -14,13 +14,20 @@ Future<bool> _preview(
     _message(context, block);
     return false;
   }
-  return _confirm(context, market, 'install', '核对安装计划', {
-    'id': p['ID'],
-    'version': version,
-    'mode': backup == '' ? mode : '',
-    'source': backup == '' ? source : '',
-    'backup': backup,
-  }, str(p['Title']));
+  return _confirm(
+    context,
+    market,
+    'install',
+    backup.isEmpty ? '核对安装计划' : '核对回滚计划',
+    {
+      'id': p['ID'],
+      'version': version,
+      'mode': backup == '' ? mode : '',
+      'source': backup == '' ? source : '',
+      'backup': backup,
+    },
+    str(p['Title']),
+  );
 }
 
 Future<bool> _confirm(
@@ -125,6 +132,7 @@ class _ApprovalState extends State<_Approval> {
           p['ID'] != widget.values['id'] ||
           p['Version'] != widget.values['version'] ||
           str(p['Backup']) != widget.values['backup'] ||
+          (str(widget.values['backup']).isNotEmpty && p['Action'] != '回滚') ||
           p['Platform'] != widget.market!.platform ||
           !RegExp(r'^[a-fA-F0-9]{32}$').hasMatch(str(p['Token'])) ||
           !RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(str(p['Digest'])) ||
@@ -145,6 +153,13 @@ class _ApprovalState extends State<_Approval> {
 
   Future<void> submit() async {
     if (!enabled) return;
+    if (install && widget.market!.queued(str(plan['ID']))) {
+      setState(() {
+        invalid = true;
+        error = '该插件正在处理，请查看任务记录';
+      });
+      return;
+    }
     if (install && number(plan['Until']) <= now) {
       setState(() {
         invalid = true;
@@ -220,7 +235,7 @@ class _ApprovalState extends State<_Approval> {
                 InfoLine('SHA-256', str(p['Digest']), copy: true),
                 InfoLine('有效期至', _date(p['Until'])),
                 Notice(
-                  '涉及 ${number(p['Instances'])} 个实例，其中 ${number(p['Active'])} 个已启用。切换期间服务会短暂停止。新安装默认停用。',
+                  '涉及 ${number(p['Instances'])} 个实例，其中 ${number(p['Active'])} 个已启用。升级或回滚将保留原有启用状态，切换期间可能短暂中断。新安装默认停用。',
                   warning: true,
                 ),
               ],
@@ -304,7 +319,7 @@ class _Job extends StatelessWidget {
         error = str(j['Error']),
         size = number(j['Size']);
     final item = market.find(str(j['Plugin']));
-    final progress = size == 0
+    final progress = size == 0 || j['Phase'] != '下载'
         ? null
         : (number(j['Bytes']) / size).clamp(0.0, 1.0);
     return Panel(
@@ -343,7 +358,12 @@ class _Job extends StatelessWidget {
                 Expanded(
                   child: Text(
                     progress == null
-                        ? '处理中'
+                        ? switch (j['Phase']) {
+                            '排队' => '等待其他任务完成',
+                            '预热' => '验证新版本，原服务继续运行',
+                            '切换' => '正在切换，暂不可取消',
+                            _ => '处理中',
+                          }
                         : '${(progress * 100).toStringAsFixed(0)}% · ${_size(size)}',
                     style: caption,
                   ),
@@ -371,12 +391,12 @@ class _Job extends StatelessWidget {
           if (error != '') ...[
             _gap,
             Notice(error, warning: true),
-            if (item != null)
+            if (item != null && !market.queued(str(j['Plugin'])))
               TextButton(
                 onPressed: () => open(item, version: str(j['Version'])),
                 child: const Text('重新预览'),
               ),
-          ] else if (!active)
+          ] else if (!active && j['Phase'] != '已取消')
             const Text('已完成。新插件请前往「已安装」配置并启用。', style: secondary),
         ],
       ),

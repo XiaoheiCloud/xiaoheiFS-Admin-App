@@ -20,10 +20,12 @@ class PluginsSettingsScreen extends StatefulWidget {
     required this.onChanged,
     required this.preventLaunch,
     required this.catalog,
+    this.revision = 0,
     required this.onDetails,
     required this.onMarket,
   });
   final List<Data> catalog;
+  final int revision;
   final ValueChanged<Data> onDetails;
   final VoidCallback? onMarket;
   final bool preventLaunch;
@@ -34,6 +36,12 @@ class PluginsSettingsScreen extends StatefulWidget {
 }
 
 class _PluginsSettingsScreenState extends State<PluginsSettingsScreen> {
+  @override
+  void didUpdateWidget(covariant PluginsSettingsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.revision != oldWidget.revision) unawaited(_load());
+  }
+
   Timer? _timer;
   bool _loading = false;
   String _error = '';

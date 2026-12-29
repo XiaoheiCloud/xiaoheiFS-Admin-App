@@ -53,6 +53,13 @@ class MarketLink extends StatefulWidget {
 
 class _MarketLinkState extends State<MarketLink> {
   String badge = '';
+  Timer? pending;
+  @override
+  void dispose() {
+    pending?.cancel();
+    super.dispose();
+  }
+
   @override
   void initState() {
     super.initState();
@@ -64,12 +71,28 @@ class _MarketLinkState extends State<MarketLink> {
     if (api == null) return;
     try {
       final s = await api.getJson('$marketBase/summary');
+      if (!mounted) return;
+      pending?.cancel();
+      if (number(s['Active']) > 0 || s['Checking'] == true) {
+        pending = Timer(const Duration(seconds: 5), () {
+          if (mounted &&
+              ModalRoute.of(context)?.isCurrent == true &&
+              WidgetsBinding.instance.lifecycleState ==
+                  AppLifecycleState.resumed) {
+            _summary();
+          }
+        });
+      }
       if (mounted) {
         setState(
           () => badge = s['Expired'] == true
               ? '安全信息过期'
               : number(s['Revoked']) > 0
               ? '${s['Revoked']} 个已撤销'
+              : number(s['Active']) > 0
+              ? '${s['Active']} 个任务'
+              : s['Checking'] == true
+              ? '正在检查'
               : number(s['Updates']) > 0
               ? '${s['Updates']} 个更新'
               : '',
@@ -203,6 +226,7 @@ class _PluginCenterState extends State<PluginCenter> {
           ModalRoute.of(context)?.isCurrent != true ||
           tab == 4 ||
           market.running != null ||
+          market.checking ||
           market.legacy) {
         return;
       }
@@ -295,11 +319,17 @@ class _PluginCenterState extends State<PluginCenter> {
                 foregroundColor: Colors.white,
                 disabledForegroundColor: Colors.white60,
               ),
-              onPressed: market.loading
+              onPressed: market.loading || market.checking
                   ? null
                   : () => market.load(check: view.isNotEmpty),
               icon: const Icon(Icons.sync, size: 18),
-              label: Text(view.isEmpty ? '刷新' : '检查更新'),
+              label: Text(
+                market.checking
+                    ? '正在检查'
+                    : view.isEmpty
+                    ? '刷新'
+                    : '检查更新',
+              ),
             ),
           ],
         ),
@@ -309,7 +339,13 @@ class _PluginCenterState extends State<PluginCenter> {
               if (market.loading) const LinearProgressIndicator(minHeight: 2),
               if (!market.legacy)
                 _tabs(
-                  ['插件市场', '已安装', '可用更新($count)', '任务记录', '源与信任'],
+                  [
+                    '插件市场',
+                    '已安装',
+                    '可用更新($count)',
+                    market.remaining > 0 ? '任务(${market.remaining})' : '任务记录',
+                    '源与信任',
+                  ],
                   tab,
                   select,
                 ),
@@ -318,6 +354,7 @@ class _PluginCenterState extends State<PluginCenter> {
                 child: market.legacy || tab == 1
                     ? PluginsSettingsScreen(
                         catalog: market.items,
+                        revision: market.installedRevision,
                         onDetails: (p) => details(p),
                         onMarket: market.legacy ? null : () => select(0),
                         preventLaunch: view.isNotEmpty && market.expired,
@@ -362,7 +399,7 @@ class _PluginCenterState extends State<PluginCenter> {
         ListTile(
           tileColor: tint,
           title: Text(
-            '${market.running!['Plugin']} · ${market.running!['Phase']}',
+            '任务 ${market.remaining} · ${market.running!['Plugin']} · ${market.running!['Phase']}',
             style: secondary,
           ),
           onTap: () => select(3),
@@ -499,7 +536,7 @@ class _PluginCenterState extends State<PluginCenter> {
               children: [
                 InkWell(onTap: () => details(p), child: _Heading(p, market)),
                 if (block.isNotEmpty &&
-                    market.running == null &&
+                    !market.queued(str(p['ID'])) &&
                     !market.expired)
                   Text(
                     block,

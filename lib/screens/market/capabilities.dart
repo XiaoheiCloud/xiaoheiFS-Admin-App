@@ -5,6 +5,9 @@ import '../../widgets/console.dart';
 import 'controller.dart';
 
 const _labels = {
+  'provider_schema': '套餐高级参数',
+  'disk_shrink': '允许磁盘缩容',
+  'disk_fixed': '固定磁盘容量',
   'catalog_sync': '同步商品目录',
   'lifecycle': '实例生命周期管理',
   'panel_login': '登录管理面板',
@@ -82,6 +85,15 @@ Iterable<_Feature> _features(dynamic data, {String parent = ''}) sync* {
       final key = str(entry.key);
       if (key == 'not_supported_reasons' || reasons.containsKey(key)) continue;
       final value = entry.value;
+      if (key == 'port_mapping_protocols' && value is List) {
+        final names = ['tcp', 'udp', 'tcp+udp']
+            .where(value.contains)
+            .map((v) => v.toUpperCase().replaceAll('+', ' + '));
+        if (names.isNotEmpty) {
+          yield (label: '端口映射协议', available: true, detail: names.join('、'));
+        }
+        continue;
+      }
       final label = _labels[key] ?? key;
       if (value is Map || value is List) {
         yield* _features(value, parent: label);
